@@ -16,6 +16,7 @@
 #include "json.h"
 #include "ota_rollback.h"
 #include "ota_progress.h"
+#include "firmngin_health.h"
 #include "audio_stream_protocol.h"
 #include "firmngin_i2s.h"
 #include "md5.h"
@@ -490,6 +491,10 @@ typedef std::function<void(Inits &)> InitCallbackFunction;
 typedef std::function<void(EntityCommand &)> EntityCommandCallbackFunction;
 typedef std::function<void(ActiveSession &)> ActiveSessionCallbackFunction;
 typedef std::function<void(const char *status, const char *message)> OTACallbackFunction;
+// Device health: the library owns the wire format and the topic, so an app only
+// supplies what the firmware cannot know (a volume at a custom mount point).
+// See docs/device-health.md.
+typedef std::function<uint8_t(FirmnginHealthStorage *out, uint8_t capacity)> FirmnginHealthStorageSource;
 
 // Audio playback model (ESP32):
 //   WebSocket task → reassembles 640 B mono frames → ring buffer (non-blocking
@@ -1016,6 +1021,23 @@ public:
     uint16_t getQueueSize() const;
     void clearQueue();
 
+    // Health telemetry: per-core CPU, internal/PSRAM heap, mounted storage and flash
+    // / NVS / reset diagnostics, sent as one report on /d/{id}/dh. Off by default:
+    // nothing on the server configures or acknowledges it, so a device that never
+    // calls this reports nothing. Once on, the first report goes out as soon as the
+    // link is up, then one per interval; a reconnect reports at once again.
+    // Nothing is backfilled or queued.
+    // setHealthTelemetry(false) turns reporting off whatever the interval (the
+    // cadence is kept for the next enable). Enabling returns false when intervalMs
+    // is outside [FNG_HEALTH_MIN_INTERVAL_MS, FNG_HEALTH_MAX_INTERVAL_MS] (1 s ..
+    // 24 h) — the setting is then left unchanged.
+    bool setHealthTelemetry(bool enabled, uint32_t intervalMs = FNG_HEALTH_DEFAULT_INTERVAL_MS);
+    FirmnginHealthConfig getHealthConfig() const { return _health.config(); }
+    // A volume at a mount point the firmware cannot guess. Standard mounts
+    // (LittleFS, /sd, /sdcard, /ffat) are measured without help; nothing here
+    // mounts or formats anything.
+    void setHealthStorageSource(FirmnginHealthStorageSource source);
+
     void on(const char *state, StateCallbackFunction callback);
     void on(DeviceStateType state, StateCallbackFunction callback);
     void on(DeviceStateType state, VerificationCallbackFunction callback);
@@ -1080,6 +1102,15 @@ public:
     bool startAudioInput(const char *key);
     void stopAudioInput();
     bool isAudioInputRecording() const;
+
+
+    // After an entity command handler returns, publish the value it applied
+    // back to the server (`/d/{id}/ps`). That report is what clears the dashboard's
+    // pending/"Awaiting device" state — a device that only applies the command stays
+    // pending forever. Enabled by default; turn it off only for entities whose
+    // applied value differs from the command (clamping, a valve that failed),
+    // and call pushEntity() with the real value from the handler instead.
+    void setReportEntityCommands(bool enabled = true);
 
     bool pushEntity(const char *key, const char *value);
     bool pushEntity(const char *key, const String &value);
@@ -1261,6 +1292,7 @@ private:
     bool _mqttNoTls = (FIRMNGIN_NO_TLS != 0);
     bool _insecure = false;
     bool _securityReady = false;
+    bool _reportEntityCommands = true;
     bool _e2eeEnabled = false;
     uint8_t _e2eeKeyBytes[32] = {0};
     uint8_t _e2eeKeyLen = 0;
@@ -1435,6 +1467,14 @@ private:
     String _cloudLogTopic;
     size_t _cloudLogSent = 0;
     unsigned long _cloudLogLastAttemptMs = 0;
+    // Health schedule, its storage source and the one report buffer. The wire
+    // format lives in firmngin_health.cpp; the setting is the firmware's own, so
+    // nothing here is persisted or restored.
+    FngHealthScheduler _health;
+    FirmnginHealthStorageSource _healthStorage;
+    char _healthBuf[FNG_HEALTH_REPORT_MAX] = {};
+    void _processHealth();
+    bool _healthPublish(size_t length);
     bool _linkForced = false;       // linkUp() override active
     bool _linkForcedState = false;  // last linkUp() value
     bool _mqttIsConnected() const;
@@ -1481,6 +1521,9 @@ private:
     void setupLWT();
     uint64_t getTimestampMillis(); // Returns Unix epoch milliseconds, or 0 until system time is valid
     bool publishPayload(const char *path, const char *payload, bool retained = false);
+    // queueable=false is for a sample that describes a moment: replaying it after
+    // a reconnect would report history as the present (device health).
+    bool _publishPayload(const char *path, const char *payload, bool retained, bool queueable);
     bool publishOTAStatus(const char *status, const char *message,
                           const char *artifactId = nullptr, int progressOverride = -1);
     const char *_activeServiceCACert() const;

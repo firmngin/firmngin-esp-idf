@@ -46,6 +46,7 @@ void run_device(Firmngin &device, const char *ssid, const char *password)
     });
     while (!connected) vTaskDelay(pdMS_TO_TICKS(200));
     device.linkUp(true);
+    // Entity command echo is on by default (disable with setReportEntityCommands(false)).
     device.begin();
     int counter = 0;
     while (true)

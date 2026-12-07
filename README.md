@@ -20,6 +20,10 @@ mirrors `src/` verbatim — never edit the port's `src/` directly.
 - **Vending mode** with SKU dispense callbacks
 - **Image Upload** for camera-equipped devices
 - **OTA updates** with bootloader rollback
+- **Health telemetry** (opt-in, device-scheduled via `setHealthTelemetry()`):
+  per-core CPU, internal/PSRAM heap, mounted storage and flash/NVS/reset
+  diagnostics, one report per interval on `/d/{id}/dh` — see
+  `docs/device-health.md`
 - **Secure connection** via mTLS
 
 ## Layout
@@ -65,6 +69,25 @@ Application code activates WiFi with `esp_wifi`/`esp_netif` and reports link sta
 through `fngin.linkUp(bool)`, which keeps the network seam framework-neutral.
 Verified HTTPS is the default; `setInsecure(true)` requires an SDK built with
 `CONFIG_ESP_TLS_INSECURE` and `CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY`.
+
+## Entity Command Confirmation
+
+A command is only *confirmed* when the device reports the value it applied. Without
+that report the dashboard keeps the entity pending ("Awaiting device") until it gives
+up. Reporting is on by default: after every entity command handler returns, the
+applied value is published automatically.
+
+```cpp
+ON_ENTITY(Entity("2"), [](EntityCommand &cmd) {
+    printf("entity cmd: key=%s value=%s\n", cmd.key().c_str(), cmd.value().c_str());
+});
+
+device.begin();
+```
+
+Turn it off only for an entity whose applied value differs from the command (clamping, a
+valve that failed to open) and report the real value from the handler with
+`pushEntity()` instead.
 
 ## Compatibility with Arduino
 
