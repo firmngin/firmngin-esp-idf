@@ -1,6 +1,7 @@
 #include <unity.h>
 
 #include "identity_meta.h"
+#include "fng_fs.h"
 
 void test_trim_strips_spaces_and_newline()
 {
@@ -125,7 +126,7 @@ void test_validate_record_accepts_complete()
     TEST_ASSERT_TRUE(validateIdentityRecord(r));
 }
 
-void test_validate_record_rejects_wrong_decryptor_length()
+void test_validate_record_accepts_absent_or_empty_decryptor()
 {
     FirmnginIdentityRecord r;
     r.deviceId = "d1";
@@ -138,7 +139,26 @@ void test_validate_record_rejects_wrong_decryptor_length()
     r.clientCert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
     r.privateKey = "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----";
     r.serviceCaCert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
+    TEST_ASSERT_TRUE(validateIdentityRecord(r));
+    // An explicit strict caller can still require it, but flash identity does not.
+    TEST_ASSERT_FALSE(validateIdentityRecord(r, true));
+}
+
+void test_validate_record_rejects_present_bad_decryptor()
+{
+    FirmnginIdentityRecord r;
+    r.deviceId = "d1";
+    r.deviceKey = "k1";
+    r.decryptor = "abc";
+    r.tlsMode = "fingerprint";
+    r.fingerprintHex = "0011223344556677889900112233445566778899";
+    r.apiBaseUrl = "https://api.firmngin.dev/api/v1";
+    r.otaBaseUrl = "https://ota.firmngin.dev/api/v1/ota";
+    r.clientCert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
+    r.privateKey = "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----";
+    r.serviceCaCert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
     TEST_ASSERT_FALSE(validateIdentityRecord(r));
+    TEST_ASSERT_FALSE(validateIdentityRecord(r, true));
 }
 
 void test_runtime_identity_allows_explicitly_disabled_e2ee_but_not_bad_tls()
@@ -152,12 +172,35 @@ void test_runtime_identity_allows_explicitly_disabled_e2ee_but_not_bad_tls()
     r.caCert = r.clientCert = r.serviceCaCert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
     r.privateKey = "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----";
     TEST_ASSERT_TRUE(validateIdentityRecord(r, false));
-    TEST_ASSERT_FALSE(validateIdentityRecord(r)); // Factory provisioning remains strict.
+    TEST_ASSERT_TRUE(validateIdentityRecord(r)); // decryptor is optional now
     r.decryptor = "not hex";
     TEST_ASSERT_FALSE(validateIdentityRecord(r, false));
+    TEST_ASSERT_FALSE(validateIdentityRecord(r));
     r.decryptor = "";
     r.serviceCaCert = "";
     TEST_ASSERT_FALSE(validateIdentityRecord(r, false));
+}
+
+void test_parse_meta_without_decryptor_validates()
+{
+    FirmnginIdentityRecord r;
+    String meta = "device_id=d1\ndevice_key=k1\ntls=ca\n"
+                  "api_base_url=https://api.firmngin.dev/api/v1\n"
+                  "ota_base_url=https://ota.firmngin.dev/api/v1/ota\n";
+    TEST_ASSERT_TRUE(parseMeta(meta, r));
+    TEST_ASSERT_EQUAL_UINT(0, r.decryptor.length());
+    r.caCert = r.clientCert = r.serviceCaCert =
+        "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
+    r.privateKey = "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----";
+    TEST_ASSERT_TRUE(validateIdentityRecord(r));
+}
+
+void test_fs_mount_formats_only_blank_or_explicit_provisioning()
+{
+    TEST_ASSERT_FALSE(fng_fs_mount_needs_format(false, true, true));
+    TEST_ASSERT_FALSE(fng_fs_mount_needs_format(true, false, false));
+    TEST_ASSERT_TRUE(fng_fs_mount_needs_format(true, true, false));
+    TEST_ASSERT_TRUE(fng_fs_mount_needs_format(true, false, true));
 }
 
 int main()
@@ -180,7 +223,10 @@ int main()
     RUN_TEST(test_parse_meta_full_record);
     RUN_TEST(test_parse_meta_rejects_bad_endpoint);
     RUN_TEST(test_validate_record_accepts_complete);
-    RUN_TEST(test_validate_record_rejects_wrong_decryptor_length);
+    RUN_TEST(test_validate_record_accepts_absent_or_empty_decryptor);
+    RUN_TEST(test_validate_record_rejects_present_bad_decryptor);
     RUN_TEST(test_runtime_identity_allows_explicitly_disabled_e2ee_but_not_bad_tls);
+    RUN_TEST(test_parse_meta_without_decryptor_validates);
+    RUN_TEST(test_fs_mount_formats_only_blank_or_explicit_provisioning);
     return UNITY_END();
 }
