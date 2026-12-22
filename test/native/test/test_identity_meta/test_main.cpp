@@ -203,6 +203,125 @@ void test_fs_mount_formats_only_blank_or_explicit_provisioning()
     TEST_ASSERT_TRUE(fng_fs_mount_needs_format(true, false, true));
 }
 
+void test_identity_recovery_no_marker_is_noop()
+{
+    IdentityRecoveryState st;
+    st.commitMarker = false;
+    st.active = ID_SET_INVALID;
+    st.backup = ID_SET_VALID;
+    st.staged = ID_SET_VALID;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_NONE, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_keeps_valid_active()
+{
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_VALID;
+    st.backup = ID_SET_VALID;
+    st.staged = ID_SET_VALID;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_KEEP_ACTIVE, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_never_deletes_unparseable_active_without_replacement()
+{
+    // Older firmware after a rollback may not parse a newer active format; with
+    // no usable backup or staged set the destructive recovery must not delete it.
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_INVALID;
+    st.backup = ID_SET_NONE;
+    st.staged = ID_SET_NONE;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_LEAVE_UNTOUCHED, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_ignores_invalid_backup_and_staged()
+{
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_INVALID;
+    st.backup = ID_SET_INVALID;
+    st.staged = ID_SET_PARTIAL;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_LEAVE_UNTOUCHED, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_installs_valid_staged_after_backup_interruption()
+{
+    // Power loss mid backup-rename: active and backup are partial, .next is whole.
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_PARTIAL;
+    st.backup = ID_SET_PARTIAL;
+    st.staged = ID_SET_VALID;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_INSTALL_STAGED, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_installs_valid_staged_over_valid_backup()
+{
+    // Power loss after the backup phase and before the first staged rename.
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_NONE;
+    st.backup = ID_SET_VALID;
+    st.staged = ID_SET_VALID;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_INSTALL_STAGED, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_restores_valid_backup_after_staged_interruption()
+{
+    // Power loss mid commit-rename: active and .next are partial, .bak is whole.
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_PARTIAL;
+    st.backup = ID_SET_VALID;
+    st.staged = ID_SET_PARTIAL;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_RESTORE_BACKUP, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_requires_valid_backup_to_restore()
+{
+    IdentityRecoveryState st;
+    st.commitMarker = true;
+    st.active = ID_SET_PARTIAL;
+    st.backup = ID_SET_PARTIAL;
+    st.staged = ID_SET_PARTIAL;
+    TEST_ASSERT_EQUAL_INT(ID_RECOVER_LEAVE_UNTOUCHED, fng_identity_recovery_decide(st));
+}
+
+void test_identity_recovery_exhaustive_state_table()
+{
+    const IdentitySetStatus statuses[] = {ID_SET_NONE, ID_SET_PARTIAL, ID_SET_INVALID, ID_SET_VALID};
+    for (int marker = 0; marker <= 1; marker++)
+    {
+        for (int a = 0; a < 4; a++)
+        {
+            for (int b = 0; b < 4; b++)
+            {
+                for (int s = 0; s < 4; s++)
+                {
+                    IdentityRecoveryState st;
+                    st.commitMarker = marker != 0;
+                    st.active = statuses[a];
+                    st.backup = statuses[b];
+                    st.staged = statuses[s];
+                    IdentityRecoveryAction expected;
+                    if (!st.commitMarker)
+                        expected = ID_RECOVER_NONE;
+                    else if (st.active == ID_SET_VALID)
+                        expected = ID_RECOVER_KEEP_ACTIVE;
+                    else if (st.staged == ID_SET_VALID)
+                        expected = ID_RECOVER_INSTALL_STAGED;
+                    else if (st.backup == ID_SET_VALID)
+                        expected = ID_RECOVER_RESTORE_BACKUP;
+                    else
+                        expected = ID_RECOVER_LEAVE_UNTOUCHED;
+                    TEST_ASSERT_EQUAL_INT(expected, fng_identity_recovery_decide(st));
+                }
+            }
+        }
+    }
+}
+
 int main()
 {
     UNITY_BEGIN();
@@ -228,5 +347,14 @@ int main()
     RUN_TEST(test_runtime_identity_allows_explicitly_disabled_e2ee_but_not_bad_tls);
     RUN_TEST(test_parse_meta_without_decryptor_validates);
     RUN_TEST(test_fs_mount_formats_only_blank_or_explicit_provisioning);
+    RUN_TEST(test_identity_recovery_no_marker_is_noop);
+    RUN_TEST(test_identity_recovery_keeps_valid_active);
+    RUN_TEST(test_identity_recovery_never_deletes_unparseable_active_without_replacement);
+    RUN_TEST(test_identity_recovery_ignores_invalid_backup_and_staged);
+    RUN_TEST(test_identity_recovery_installs_valid_staged_after_backup_interruption);
+    RUN_TEST(test_identity_recovery_installs_valid_staged_over_valid_backup);
+    RUN_TEST(test_identity_recovery_restores_valid_backup_after_staged_interruption);
+    RUN_TEST(test_identity_recovery_requires_valid_backup_to_restore);
+    RUN_TEST(test_identity_recovery_exhaustive_state_table);
     return UNITY_END();
 }
