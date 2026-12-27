@@ -39,7 +39,7 @@ jobs:
   code-review:
     name: Review PR
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     if: >-
       github.event_name == 'pull_request'
       || (
@@ -81,6 +81,7 @@ jobs:
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
           ocr_version: v1.15.2
+          stream_progress: 'true'
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha }}
           incremental: 'true'
