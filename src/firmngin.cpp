@@ -488,15 +488,16 @@ void Firmngin::begin()
 #if KEYS_H_AVAILABLE
     if (!_identityLoaded)
     {
-#if defined(CA_CERT)
+        // Dashboard headers mark the PEM arrays with USE_CA_CERT.
+#if defined(USE_CA_CERT) || defined(CA_CERT)
         if (caCert == nullptr)
             caCert = CA_CERT;
 #endif
-#if defined(CLIENT_CERT)
+#if defined(USE_CA_CERT) || defined(CLIENT_CERT)
         if (clientCert == nullptr)
             clientCert = CLIENT_CERT;
 #endif
-#if defined(PRIVATE_KEY)
+#if defined(USE_CA_CERT) || defined(PRIVATE_KEY)
         if (privateKey == nullptr)
             privateKey = PRIVATE_KEY;
 #endif

@@ -67,8 +67,8 @@ jobs:
         run: pio test -e native -v --without-uploading
 
   idf-build:
-    # Pure ESP-IDF compile of the core, once with runtime identity keys and once
-    # without them (the provisioned-flash path).
+    # Build without keys in the Firmngin component, then compile with the
+    # CA-mode header visible to both the app and the component.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,4 +90,5 @@ jobs:
             idf.py build &&
             cp ../../examples/keys.h.template main/keys.h &&
             printf "\n#define USE_CA_CERT\n" >> main/keys.h &&
-            idf.py build
+            cp main/keys.h ../../src/keys.h &&
+            idf.py -B build-with-keys build
