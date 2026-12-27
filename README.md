@@ -69,7 +69,7 @@ record, and malformed keys are rejected. Without CA-mode keys the example loads 
 previously provisioned flash identity. It never erases NVS on an initialization
 error; storage recovery or factory reset is an explicit operator action.
 
-Both runtime and provisioned identities require `tls=ca` and a broker CA certificate. MQTT does not implement fingerprint pinning. Re-provision legacy `tls=fingerprint` identities before upgrading.
+New runtime and provisioned identities require `tls=ca` and a broker CA certificate. On upgrade, a legacy flash identity tagged `tls=fingerprint` can use its existing broker CA without re-provisioning. The firmware interprets it as CA mode at load time and preserves the on-disk identity for OTA rollback. A legacy identity with no broker CA still needs a CA-mode provisioning bundle.
 
 Typed `on()` registrations must match their event. For example, use `FngEvent::Payments` with `Payments &`. A mismatch leaves the existing handler unchanged.
 
