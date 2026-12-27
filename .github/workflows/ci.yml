@@ -85,10 +85,4 @@ jobs:
           esp_idf_version: ${{ matrix.idf }}
           target: esp32
           path: examples/basic
-          command: >-
-            python -m pip install "idf-component-manager>=1.5.2,<2" &&
-            idf.py build &&
-            cp ../../examples/keys.h.template main/keys.h &&
-            printf "\n#define USE_CA_CERT\n" >> main/keys.h &&
-            cp main/keys.h ../../src/keys.h &&
-            idf.py -B build-with-keys build
+          command: bash ../../scripts/build_idf_basic.sh
