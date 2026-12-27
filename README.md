@@ -1,4 +1,4 @@
-# Firmngin ESP-IDF Component
+# Firmngin ESP-IDF
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/firmngin/firmngin-esp-idf/main/logo.png" alt="Firmngin" width="96">
@@ -8,9 +8,7 @@ IoT library for ESP32 on **pure ESP-IDF**: secure mTLS communication, OTA firmwa
 updates, image upload, GPS location, payment/verification flows, and gateways that
 relay sub devices for the [Firmngin platform](https://firmngin.dev).
 
-This repository is the **source of truth**. The Arduino library
-([Firmngin-Arduino](https://github.com/firmngin/Firmngin-Arduino)) is a port that
-mirrors `src/` verbatim; never edit the port's `src/` directly.
+Arduino version: [Firmngin-Arduino](https://github.com/firmngin/Firmngin-Arduino).
 
 ## Features
 
