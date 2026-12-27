@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, must match VERSION (example: 0.1.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Determine release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid version in VERSION: $version"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_VERSION" != "$version" ]; then
+              echo "Input version ($INPUT_VERSION) must match VERSION ($version)"
+              exit 1
+            fi
+          fi
+
+          gh auth setup-git
+          git fetch --tags --force
+          tag="v$version"
+          tag_exists=false
+          if tag_commit="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+            tag_exists=true
+            if [ "$tag_commit" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Tag $tag already points to another commit. Bump VERSION and run scripts/sync_version.py."
+              exit 1
+            fi
+            if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+              echo "Release $tag already exists"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Resuming release for existing tag $tag"
+          fi
+
+          previous_tag="$(git tag --merged HEAD --list 'v*' --sort=-v:refname |
+            awk -v tag="$tag" '$0 != tag && /^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=$previous_tag" >> "$GITHUB_OUTPUT"
+          echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version (previous: ${previous_tag:-none})"
+
+      - name: Verify version manifests
+        if: steps.meta.outputs.should_release == 'true'
+        run: python3 scripts/sync_version.py --check
+
+      - name: IDF purity gate
+        if: steps.meta.outputs.should_release == 'true'
+        run: bash scripts/check_idf_purity.sh
+
+      - name: Install PlatformIO
+        if: steps.meta.outputs.should_release == 'true'
+        run: pip install platformio
+
+      - name: Run native unit tests
+        if: steps.meta.outputs.should_release == 'true'
+        working-directory: test/native
+        run: pio test -e native -v --without-uploading
+
+      - name: Build examples/basic with ESP-IDF
+        if: steps.meta.outputs.should_release == 'true'
+        uses: >-
+          espressif/esp-idf-ci-action@9d38657f3d789ca759b2b37aaf5ceffbc42c4f0d
+        with:
+          esp_idf_version: v5.3.1
+          target: esp32
+          path: examples/basic
+          command: >-
+            python -m pip install 'idf-component-manager>=1.5.2,<2' &&
+            idf.py build &&
+            cp ../../examples/keys.h.template main/keys.h &&
+            printf '\n#define USE_CA_CERT\n' >> main/keys.h &&
+            cp main/keys.h ../../src/keys.h &&
+            idf.py -B build-with-keys build
+
+      - name: Generate release notes
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          LLM_API_URL: ${{ secrets.OCR_LLM_URL }}
+          LLM_AUTH_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          LLM_MODEL: ${{ vars.OCR_LLM_MODEL }}
+          LLM_USE_ANTHROPIC: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+        run: |
+          python3 scripts/generate_release_notes.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --previous-tag "${{ steps.meta.outputs.previous_tag }}" \
+            --output release_notes.md
+
+      - name: Create and push tag
+        if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.tag_exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin "v$VERSION"
+
+      - name: Create GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" \
+            --verify-tag \
+            --title "v$VERSION" \
+            --notes-file release_notes.md

@@ -1,4 +1,7 @@
 #include "firmngin.h"
+#if defined(ESP_PLATFORM)
+#include <cJSON.h>
+#endif
 #include "firmngin_identity.h"
 #include "hmac.h"
 #include "http_response.h"
@@ -20,43 +23,161 @@
 
 #if defined(ESP_PLATFORM)
 #include <esp_ota_ops.h>
+#include <esp_timer.h>
+#include <sdkconfig.h>
+#include <freertos/task.h>
+
+namespace
+{
+SemaphoreHandle_t g_fngOtaConfirmLock = nullptr;
+SemaphoreHandle_t g_fngOtaDeadlineSignal = nullptr;
+esp_timer_handle_t g_fngOtaDeadlineTimer = nullptr;
+std::atomic<bool> g_fngOtaDeadlineStarted{false};
+std::atomic<bool> g_fngOtaDeadlineBlocked{false};
+
+SemaphoreHandle_t fngOtaConfirmLock()
+{
+    if (g_fngOtaConfirmLock == nullptr)
+        g_fngOtaConfirmLock = xSemaphoreCreateMutex();
+    return g_fngOtaConfirmLock;
+}
+
+void fngOtaReadRunningImageState(bool &pendingVerify, bool &confirmed)
+{
+    pendingVerify = false;
+    confirmed = false;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    if (running != nullptr && esp_ota_get_state_partition(running, &state) == ESP_OK)
+    {
+        pendingVerify = state == ESP_OTA_IMG_PENDING_VERIFY;
+        confirmed = state == ESP_OTA_IMG_VALID;
+    }
+}
+
+// Serialised with the confirmation path via fngOtaConfirmLock(). Never
+// invalidates a running image that is not PENDING_VERIFY.
+bool fngOtaHandleDeadlineRollback()
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    if (running == nullptr ||
+        esp_ota_get_state_partition(running, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY)
+        return false;
+    SemaphoreHandle_t lock = fngOtaConfirmLock();
+    if (lock == nullptr || xSemaphoreTake(lock, pdMS_TO_TICKS(5000)) != pdTRUE)
+    {
+        g_fngOtaDeadlineBlocked.store(true);
+        return true;
+    }
+    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY)
+    {
+        if (!esp_ota_check_rollback_is_possible())
+            g_fngOtaDeadlineBlocked.store(true);
+        else if (esp_ota_mark_app_invalid_rollback_and_reboot() != ESP_OK)
+            g_fngOtaDeadlineBlocked.store(true);
+    }
+    xSemaphoreGive(lock);
+    return true;
+}
+
+void fngOtaDeadlineWorker(void *)
+{
+    if (g_fngOtaDeadlineSignal != nullptr)
+        xSemaphoreTake(g_fngOtaDeadlineSignal, portMAX_DELAY);
+    fngOtaHandleDeadlineRollback();
+    if (g_fngOtaDeadlineBlocked.load())
+        Console.println("OTA rollback: boot confirmation timed out; rollback is not possible");
+    if (g_fngOtaDeadlineTimer != nullptr)
+    {
+        esp_timer_delete(g_fngOtaDeadlineTimer);
+        g_fngOtaDeadlineTimer = nullptr;
+    }
+    if (g_fngOtaDeadlineSignal != nullptr)
+    {
+        vSemaphoreDelete(g_fngOtaDeadlineSignal);
+        g_fngOtaDeadlineSignal = nullptr;
+    }
+    vTaskDelete(nullptr);
+}
+
+void fngOtaDeadlineTimerCallback(void *)
+{
+    if (g_fngOtaDeadlineSignal != nullptr)
+        xSemaphoreGive(g_fngOtaDeadlineSignal);
+}
+
+void fngOtaArmDeadlineWatchdog()
+{
+    if (g_fngOtaDeadlineStarted.exchange(true))
+        return;
+    bool pendingVerify = false, confirmed = false;
+    fngOtaReadRunningImageState(pendingVerify, confirmed);
+    (void)confirmed;
+    if (!pendingVerify)
+    {
+        g_fngOtaDeadlineStarted.store(false);
+        return;
+    }
+    fngOtaConfirmLock();
+    g_fngOtaDeadlineSignal = xSemaphoreCreateBinary();
+    if (g_fngOtaDeadlineSignal == nullptr)
+    {
+        g_fngOtaDeadlineStarted.store(false);
+        return;
+    }
+    esp_timer_create_args_t args = {};
+    args.callback = &fngOtaDeadlineTimerCallback;
+    args.name = "fng_ota_rb";
+    if (esp_timer_create(&args, &g_fngOtaDeadlineTimer) != ESP_OK)
+    {
+        vSemaphoreDelete(g_fngOtaDeadlineSignal);
+        g_fngOtaDeadlineSignal = nullptr;
+        g_fngOtaDeadlineStarted.store(false);
+        return;
+    }
+    int64_t timeoutUs = static_cast<int64_t>(FIRMNGIN_OTA_CONFIRM_TIMEOUT_MS) * 1000LL;
+    int64_t delayUs = timeoutUs - esp_timer_get_time();
+    if (delayUs < 1)
+        delayUs = 1;
+    if (esp_timer_start_once(g_fngOtaDeadlineTimer, delayUs) != ESP_OK ||
+        xTaskCreate(fngOtaDeadlineWorker, "fng_ota_rb", 4096, nullptr,
+                    tskIDLE_PRIORITY + 1, nullptr) != pdPASS)
+    {
+        esp_timer_stop(g_fngOtaDeadlineTimer);
+        esp_timer_delete(g_fngOtaDeadlineTimer);
+        g_fngOtaDeadlineTimer = nullptr;
+        vSemaphoreDelete(g_fngOtaDeadlineSignal);
+        g_fngOtaDeadlineSignal = nullptr;
+        g_fngOtaDeadlineStarted.store(false);
+        return;
+    }
+}
+
+void fngOtaArmDeadlineIfRunning()
+{
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING)
+        fngOtaArmDeadlineWatchdog();
+}
+}
+
+// Strong override of the Arduino core's weak hook (esp32-hal-misc.c), kept in
+// firmngin.cpp so any sketch that uses Firmngin links it. Returning true keeps
+// the running image PENDING_VERIFY until loop()/the deadline decides.
+#if defined(ARDUINO) && defined(CONFIG_APP_ROLLBACK_ENABLE) && !defined(FIRMNGIN_NO_VERIFY_ROLLBACK_LATER)
+extern "C" bool verifyRollbackLater()
+{
+    fngOtaArmDeadlineIfRunning();
+    return true;
+}
+#endif
 #endif
 
 const char *NTP_SERVER = "pool.ntp.org";
 int GMT_OFFSET_SEC = 7 * 3600;
 int DAYLIGHT_OFFSET_SEC = 0;
-
-const char *MQTT_SERVER_ADDR = FIRMNGIN_SERVER_ADDR;
-const int MQTT_SERVER_PORT = FIRMNGIN_SERVER_PORT;
-
-static bool parseFingerprintHex(const String &hexValue, uint8_t out[20])
-{
-    String hex = hexValue;
-    fng_replace_all(hex, ":", "");
-    fng_replace_all(hex, " ", "");
-    fng_toUpperCase(hex);
-    if (hex.length() != 40)
-        return false;
-    for (int i = 0; i < 20; i++)
-    {
-        char c1 = hex[i * 2];
-        char c2 = hex[i * 2 + 1];
-        auto nibble = [](char c) -> int
-        {
-            if (c >= '0' && c <= '9')
-                return c - '0';
-            if (c >= 'A' && c <= 'F')
-                return c - 'A' + 10;
-            return -1;
-        };
-        int hi = nibble(c1);
-        int lo = nibble(c2);
-        if (hi < 0 || lo < 0)
-            return false;
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    return true;
-}
 
 static bool validateDeviceCredentials(const char *deviceId, const char *deviceKey)
 {
@@ -105,66 +226,69 @@ static bool isConfiguredPEM(const char *pem, const char *beginMarker)
 }
 
 #if defined(ESP_PLATFORM)
-Firmngin::Firmngin(const char *deviceId, const char *deviceKey)
+Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const char *brokerAddr, int brokerPort)
     : _deviceId(deviceId),
       _deviceKey(deviceKey),
       _debug(false),
       _lastMQTTAttempt(0),
-      _mqttServer(MQTT_SERVER_ADDR),
-      _mqttPort(MQTT_SERVER_PORT),
+      _mqttServer(brokerAddr),
+      _mqttPort(brokerPort),
       _e2eeEnabled(false)
 {
     if (!PLATFORM_SUPPORTED)
     {
         Console.println("ERROR: Platform not supported");
     }
+    fngOtaArmDeadlineIfRunning();
 }
 
-Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const char *caCert, const char *clientCert, const char *privateKey)
+Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const char *caCert, const char *clientCert, const char *privateKey, const char *brokerAddr, int brokerPort)
     : _deviceId(deviceId),
       _deviceKey(deviceKey),
       _debug(false),
       _lastMQTTAttempt(0),
-      _mqttServer(MQTT_SERVER_ADDR),
-      _mqttPort(MQTT_SERVER_PORT),
+      _mqttServer(brokerAddr),
+      _mqttPort(brokerPort),
       _e2eeEnabled(false),
       _caCert(caCert),
       _clientCert(clientCert),
-      _privateKey(privateKey),
-      _fingerprint(nullptr)
+      _privateKey(privateKey)
 {
     if (!PLATFORM_SUPPORTED)
     {
         Console.println("ERROR: Platform not supported");
     }
+    fngOtaArmDeadlineIfRunning();
 }
 
-Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const uint8_t *fingerprint, const char *clientCert, const char *privateKey)
+Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const uint8_t *fingerprint, const char *clientCert, const char *privateKey, const char *brokerAddr, int brokerPort)
     : _deviceId(deviceId),
       _deviceKey(deviceKey),
       _debug(false),
       _lastMQTTAttempt(0),
-      _mqttServer(MQTT_SERVER_ADDR),
-      _mqttPort(MQTT_SERVER_PORT),
+      _mqttServer(brokerAddr),
+      _mqttPort(brokerPort),
       _e2eeEnabled(false),
       _caCert(nullptr),
       _clientCert(clientCert),
       _privateKey(privateKey),
-      _fingerprint(fingerprint)
+      _unsupportedFingerprint(true)
 {
+    (void)fingerprint;
     if (!PLATFORM_SUPPORTED)
     {
         Console.println("ERROR: Platform not supported");
     }
+    fngOtaArmDeadlineIfRunning();
 }
 #else
-Firmngin::Firmngin(const char *deviceId, const char *deviceKey)
+Firmngin::Firmngin(const char *deviceId, const char *deviceKey, const char *brokerAddr, int brokerPort)
     : _deviceId(deviceId),
       _deviceKey(deviceKey),
       _debug(false),
       _lastMQTTAttempt(0),
-      _mqttServer(MQTT_SERVER_ADDR),
-      _mqttPort(MQTT_SERVER_PORT),
+      _mqttServer(brokerAddr),
+      _mqttPort(brokerPort),
       _e2eeEnabled(false)
 {
     if (!PLATFORM_SUPPORTED)
@@ -183,7 +307,7 @@ Firmngin::~Firmngin()
 
 bool Firmngin::setIdentity(const FirmnginIdentityRecord &identity)
 {
-    if (_securityReady || _otaTransfer != nullptr || identity.tlsMode != "ca" ||
+    if (_securityReady || _otaTransfer != nullptr ||
         !validateDeviceCredentials(identity.deviceId.c_str(), identity.deviceKey.c_str()) ||
         !validateIdentityRecord(identity, false))
         return false;
@@ -203,10 +327,6 @@ void Firmngin::_applyIdentity(const FirmnginIdentityRecord &identity)
     _runtimeCaCert = identity.caCert;
     _runtimeServiceCaCert = identity.serviceCaCert;
     _runtimeDecryptor = identity.decryptor;
-    _runtimeUseFingerprint = identity.tlsMode == "fingerprint";
-    _runtimeUseCA = identity.tlsMode == "ca";
-    if (identity.fingerprintHex.length() > 0)
-        _runtimeUseFingerprint = parseFingerprintHex(identity.fingerprintHex, _runtimeFingerprint);
     if (identity.brokerAddr.length() > 0)
         _mqttServer = identity.brokerAddr;
     if (identity.brokerPort > 0)
@@ -218,121 +338,6 @@ void Firmngin::_applyIdentity(const FirmnginIdentityRecord &identity)
     if (identity.audioStreamUrl.length() > 0)
         _runtimeAudioStreamUrl = identity.audioStreamUrl;
     _runtimeAudioStreamToken = identity.audioStreamToken;
-}
-
-String Firmngin::getPathPayment(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_PAYMENT;
-}
-
-String Firmngin::getPathDispense(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_DISPENSE;
-}
-
-String Firmngin::getPathDeviceStatus(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_DEVICE_STATUS;
-}
-
-String Firmngin::getPathPendingPayment(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_PENDING_PAYMENT;
-}
-
-String Firmngin::getPathPostpaidReady(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_POSTPAID_READY;
-}
-
-String Firmngin::getPathMetadataOnPending(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_METADATA_ON_PENDING;
-}
-
-String Firmngin::getPathMetadataPostpaidReady(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_METADATA_POSTPAID_READY;
-}
-
-String Firmngin::getPathMetadataOnActiveService(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_METADATA_ON_ACTIVE_SERVICE;
-}
-
-String Firmngin::getPathMetadataOnExpired(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_METADATA_ON_EXPIRED;
-}
-
-String Firmngin::getPathMetadataOnSuccess(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_METADATA_ON_SUCCESS;
-}
-
-String Firmngin::getPathInit(String deviceId)
-{
-    return String("/c/") + deviceId + "/init";
-}
-
-String Firmngin::getPathDisplayPIN(String deviceId)
-{
-    return String("/c/") + deviceId + "/dpin";
-}
-
-String Firmngin::getPathVerificationResult(String deviceId)
-{
-    return String("/c/") + deviceId + "/vr";
-}
-
-String Firmngin::getPathUsageResponse(String deviceId)
-{
-    return String("/c/") + deviceId + "/ur";
-}
-
-String Firmngin::getPathLimitExceeded(String deviceId)
-{
-    return String("/c/") + deviceId + "/le";
-}
-
-String Firmngin::getPathNearLimit(String deviceId)
-{
-    return String("/c/") + deviceId + "/nl";
-}
-
-String Firmngin::getPathUpdateEntity(String deviceId)
-{
-    return String("/d/") + deviceId + "/ps";
-}
-
-String Firmngin::getPathUpdateEntities(String deviceId)
-{
-    return String("/d/") + deviceId + "/psb";
-}
-
-String Firmngin::getPathRequestInit(String deviceId)
-{
-    return String("/d/") + deviceId + "/a/init";
-}
-
-String Firmngin::getPathSessionEnd(String deviceId)
-{
-    return String("/d/") + deviceId + "/a/ses-n";
-}
-
-String Firmngin::getPathEntityCommand(String deviceId)
-{
-    return String("/d/") + deviceId + "/rs/+";
-}
-
-String Firmngin::getPathPing(String deviceId)
-{
-    return String("/c/") + deviceId + "/" + PATH_PING;
-}
-
-String Firmngin::getOTATriggerPath(String deviceId)
-{
-    return String("/c/") + deviceId + "/ot/trg";
 }
 
 static void printBanner()
@@ -387,6 +392,15 @@ void Firmngin::begin()
 
     _otaRollbackSetup();
 
+#if defined(ESP_PLATFORM)
+    // Never silently substitute keys.h CA verification for requested pinning.
+    if (_unsupportedFingerprint && !_runtimeIdentityConfigured)
+    {
+        Console.println("ERROR: MQTT fingerprint pinning is unsupported. Use the CA certificate constructor.");
+        return;
+    }
+#endif
+
     FirmnginIdentityRecord flashIdentity;
     const bool firmwareIdentityConfigured = validateDeviceCredentials(_deviceId, _deviceKey);
 #if KEYS_H_AVAILABLE
@@ -409,12 +423,12 @@ void Firmngin::begin()
         Console.println("ERROR: device identity is not configured; connection blocked");
         return;
     }
+#if KEYS_H_AVAILABLE && defined(DECRYPTOR)
     else
     {
-#if KEYS_H_AVAILABLE
         activeDecryptor = DECRYPTOR;
-#endif
     }
+#endif
 
     if (!validateDeviceCredentials(_deviceId, _deviceKey))
     {
@@ -439,9 +453,17 @@ void Firmngin::begin()
 #endif
     }
 
-    _topicUpdateEntity = "/d/" + String(_deviceId) + "/ps";
-    _topicUpdateEntities = "/d/" + String(_deviceId) + "/psb";
-    _cloudLogTopic = "/d/" + String(_deviceId) + "/lg";
+    char topic[FNG_TOPIC_MAX];
+    if (!fng_topic(topic, sizeof(topic), "d", _deviceId, "psb"))
+    {
+        Console.println("ERROR: DEVICE_ID is too long; connection blocked");
+        return;
+    }
+    _topicUpdateEntities = topic;
+    fng_topic(topic, sizeof(topic), "d", _deviceId, "ps");
+    _topicUpdateEntity = topic;
+    fng_topic(topic, sizeof(topic), "d", _deviceId, "lg");
+    _cloudLogTopic = topic;
     cloudlog.begin(fng_now_ms);
     cloudlog.onSink(
         [](const char *line, unsigned long tsMs, void *user) -> bool {
@@ -474,12 +496,19 @@ void Firmngin::begin()
 #if KEYS_H_AVAILABLE
     if (!_identityLoaded)
     {
+        // Dashboard headers mark the PEM arrays with USE_CA_CERT.
+#if defined(USE_CA_CERT) || defined(CA_CERT)
         if (caCert == nullptr)
             caCert = CA_CERT;
+#endif
+#if defined(USE_CA_CERT) || defined(CLIENT_CERT)
         if (clientCert == nullptr)
             clientCert = CLIENT_CERT;
+#endif
+#if defined(USE_CA_CERT) || defined(PRIVATE_KEY)
         if (privateKey == nullptr)
             privateKey = PRIVATE_KEY;
+#endif
     }
 #else
     (void)caCert;
@@ -520,13 +549,16 @@ void Firmngin::begin()
     }
 #endif
 
-    if (activeDecryptor == nullptr || activeDecryptor[0] == '\0' || strlen(activeDecryptor) == 0)
+    _e2eeEnabled = false;
+    if (activeDecryptor == nullptr || activeDecryptor[0] == '\0')
     {
         _e2eeKeyLen = 0;
     }
     else if (!decodeE2EEKey(activeDecryptor, _e2eeKeyBytes, _e2eeKeyLen))
     {
         _e2eeKeyLen = 0;
+        Console.println("ERROR: invalid MQTT payload encryption key; connection blocked");
+        return;
     }
     else
     {
@@ -541,6 +573,7 @@ void Firmngin::begin()
         {
             _stateCallbacks.push_back(entry);
         }
+        _entityReaders.loadDefaults();
         for (const auto &entry : deferredEntityRegistrations())
         {
             _entityCallbacks[entry.first] = entry.second;
@@ -667,59 +700,63 @@ uint64_t Firmngin::getTimestampMillis()
 
 void Firmngin::on(const char *state, StateCallbackFunction callback)
 {
-    _callbacks[String(state)] = callback;
+    if (!state || !*state)
+        return;
+    if (callback)
+        _callbacks[FngText(state)] = std::move(callback);
+    else
+        _callbacks.erase(FngText(state));
 }
 
 // State name mapping for paths
 static const char *STATE_NAMES[] = {
-    "pm",             // PAYMENT
-    "ds",             // DEVICE_STATUS
-    "pp",             // PENDING_PAYMENT
-    "pr",             // POSTPAID_READY
-    "mop",            // METADATA_ON_PENDING
-    "mpp",            // METADATA_POSTPAID_READY
-    "moa",            // METADATA_ON_ACTIVE_SERVICE
-    "moe",            // METADATA_ON_EXPIRED
-    "mos",            // METADATA_ON_SUCCESS
-    "init",           // INIT
-    "dpin",           // DISPLAY_PIN_NUMBER
-    "vr",             // VERIFICATION_RESULT
-    "ur",             // USAGE_RESPONSE
-    "le",             // LIMIT_EXCEEDED
-    "nl",             // NEAR_LIMIT
-    "verif",          // VERIFICATIONS
-    "pay",            // PAYMENTS
-    "dp",             // DISPENSES
-    "usg",            // USAGES
-    "rs",             // ENTITIES
-    "active_session", // ACTIVE_SESSION
+    "pm",             // Payment
+    "ds",             // DeviceStatus
+    "pp",             // PendingPayment
+    "pr",             // PostpaidReady
+    "mop",            // MetadataOnPending
+    "mpp",            // MetadataPostpaidReady
+    "moa",            // MetadataOnActiveService
+    "moe",            // MetadataOnExpired
+    "mos",            // MetadataOnSuccess
+    "init",           // Init
+    "dpin",           // DisplayPin
+    "vr",             // VerificationResult
+    "ur",             // UsageResponse
+    "le",             // LimitExceeded
+    "nl",             // NearLimit
+    "verif",          // Verifications
+    "pay",            // Payments
+    "dp",             // Dispenses
+    "usg",            // Usages
+    "rs",             // Entities
+    "active_session", // ActiveSession
 };
 
-void Firmngin::on(DeviceStateType state, StateCallbackFunction callback)
+void Firmngin::on(FngEvent event, StateCallbackFunction callback)
 {
-    _callbacks[String(STATE_NAMES[state])] = callback;
+    const size_t index = static_cast<size_t>(event);
+    if (index < sizeof(STATE_NAMES) / sizeof(STATE_NAMES[0]))
+        on(STATE_NAMES[index], std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, VerificationCallbackFunction callback)
+void Firmngin::on(FngEvent event, VerificationCallbackFunction callback)
 {
-    (void)state;
-    _verificationCallback = callback;
+    fng_event::bind(event, _verificationCallback, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, PaymentCallbackFunction callback)
+void Firmngin::on(FngEvent event, PaymentCallbackFunction callback)
 {
-    (void)state;
-    _paymentsCallback = callback;
+    fng_event::bind(event, _paymentsCallback, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, DispenseCallbackFunction callback)
+void Firmngin::on(FngEvent event, DispenseCallbackFunction callback)
 {
-    (void)state;
-    _dispenseCallback = callback;
+    fng_event::bind(event, _dispenseCallback, std::move(callback));
 }
 
 // Verifications constructor: parses dpin or vr JSON automatically
-Verifications::Verifications(const String &jsonPayload)
+Verifications::Verifications(const FngText &jsonPayload)
 {
     _valid = false;
     _pin = "";
@@ -729,16 +766,16 @@ Verifications::Verifications(const String &jsonPayload)
     _preconditionMet = false;
     _rawPayload = jsonPayload;
 
-    firmngin_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
+    fng_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
     char buf[128];
 
     if (p.getString("pi", buf, sizeof(buf)) > 0)
     {
-        _pin = String(buf);
+        _pin = FngText(buf);
     }
     if (p.getString("si", buf, sizeof(buf)) > 0)
     {
-        _sessionId = String(buf);
+        _sessionId = FngText(buf);
     }
     _ttl = p.getInt("ttl", 0);
     _pinMet = p.getBool("pn", false);
@@ -748,18 +785,18 @@ Verifications::Verifications(const String &jsonPayload)
 }
 
 // Payments constructor: parses pp or pm JSON automatically
-TerminalQR::TerminalQR(const String &payload)
+TerminalQR::TerminalQR(const FngText &payload)
 {
-    firmngin_json::Parser p(payload.c_str(), payload.length());
+    fng_json::Parser p(payload.c_str(), payload.length());
     // Allocate once for the entire event. Raw QR content must never be truncated
     // to the short string buffers used by payment titles.
     std::unique_ptr<char[]> buf(new (std::nothrow) char[payload.length() + 1]);
     if (!buf)
         return;
-    auto read = [&](const char *key) -> String {
+    auto read = [&](const char *key) -> FngText {
         if (p.getString(key, buf.get(), payload.length() + 1) > 0)
-            return String(buf.get());
-        return String();
+            return FngText(buf.get());
+        return FngText();
     };
     orderId = read("od");
     orderCode = read("oc");
@@ -781,7 +818,7 @@ void Firmngin::onTerminalQR(TerminalQRCallbackFunction callback)
         _terminalQRCallbacks.push_back(callback);
 }
 
-Payments::Payments(const String &jsonPayload)
+Payments::Payments(const FngText &jsonPayload)
 {
     _valid = false;
     _itemTitle = "";
@@ -794,20 +831,20 @@ Payments::Payments(const String &jsonPayload)
     _isPrePaid = false;
     _rawPayload = jsonPayload;
 
-    firmngin_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
+    fng_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
     char buf[128];
 
     if (p.getString("it", buf, sizeof(buf)) > 0)
     {
-        _itemTitle = String(buf);
+        _itemTitle = FngText(buf);
     }
     if (p.getString("pc", buf, sizeof(buf)) > 0)
     {
-        _price = String(buf);
+        _price = FngText(buf);
     }
     if (p.getString("oid", buf, sizeof(buf)) > 0)
     {
-        _orderId = String(buf);
+        _orderId = FngText(buf);
     }
     _quantity = p.getInt("q", 1);
     if (_quantity < 1)
@@ -816,7 +853,7 @@ Payments::Payments(const String &jsonPayload)
     _valid = _itemTitle.length() > 0 || _orderId.length() > 0;
 }
 
-Dispenses::Dispenses(const String &jsonPayload)
+Dispenses::Dispenses(const FngText &jsonPayload)
 {
     _valid = false;
     _count = 0;
@@ -837,10 +874,10 @@ Dispenses::Dispenses(const String &jsonPayload)
             p++;
         if (p >= end || *p == ']')
             break;
-        size_t n = firmngin_json::_extractString(p, end, buf, sizeof(buf));
+        size_t n = fng_json::_extractString(p, end, buf, sizeof(buf));
         if (n == 0)
             break;
-        _skus[_count++] = String(buf);
+        _skus[_count++] = FngText(buf);
         if (*p == '"')
         {
             p++;
@@ -859,51 +896,47 @@ Dispenses::Dispenses(const String &jsonPayload)
     _valid = _count > 0;
 }
 
-void Firmngin::on(DeviceStateType state, UsageCallbackFunction callback)
+void Firmngin::on(FngEvent event, UsageCallbackFunction callback)
 {
-    (void)state;
-    _usagesCallback = callback;
+    fng_event::bind(event, _usagesCallback, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, DeviceStateCallbackFunction callback)
+void Firmngin::on(FngEvent event, DeviceStateCallbackFunction callback)
 {
-    (void)state;
-    _deviceStateCallback = callback;
+    fng_event::bind(event, _deviceStateCallback, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, InitCallbackFunction callback)
+void Firmngin::on(FngEvent event, InitCallbackFunction callback)
 {
-    (void)state;
-    _initCallback = callback;
+    fng_event::bind(event, _initCallback, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, EntityCommandCallbackFunction callback)
+void Firmngin::on(FngEvent event, EntityCommandCallbackFunction callback)
 {
-    if (state == ENTITIES)
-    {
-        _entityGlobalCallbacks.push_back(callback);
-        return;
-    }
-    _entityCallback = callback;
+    if (callback)
+        fng_event::bind(event, _entityGlobalCallbacks, std::move(callback));
 }
 
-void Firmngin::on(DeviceStateType state, ActiveSessionCallbackFunction callback)
+void Firmngin::on(FngEvent event, ActiveSessionCallbackFunction callback)
 {
-    if (state == ACTIVE_SESSION || state == ON_ACTIVE_SESSION)
-    {
-        _activeSessionCallbacks.push_back(callback);
-    }
+    if (callback)
+        fng_event::bind(event, _activeSessionCallbacks, std::move(callback));
 }
 
 void Firmngin::onEntity(const char *key, EntityCommandCallbackFunction callback)
 {
-    _entityCallbacks[String(key)] = callback;
+    if (!key || !*key)
+        return;
+    if (callback)
+        _entityCallbacks[FngText(key)] = std::move(callback);
+    else
+        _entityCallbacks.erase(FngText(key));
 }
 
 // A newer clip cancels the one still playing, so the device plays what arrives
 // instead of fetching a URL per clip.
 // Request path of a stream url.
-static String audioStreamPath(const String &url)
+static FngText audioStreamPath(const FngText &url)
 {
     const int schemeEnd = fng_indexOf(url, "://");
     if (schemeEnd < 0)
@@ -914,9 +947,9 @@ static String audioStreamPath(const String &url)
     return fng_substring(url, pathStart);
 }
 
-String Firmngin::_resolveAudioStreamUrl() const
+FngText Firmngin::_resolveAudioStreamUrl() const
 {
-    String base = _runtimeAudioStreamUrl;
+    FngText base = _runtimeAudioStreamUrl;
     if (base.length() > 0 && fng_isWsScheme(base))
         return base;
     if (base.length() == 0)
@@ -928,10 +961,10 @@ String Firmngin::_resolveAudioStreamUrl() const
         return "";
 
     char streamId[33];
-    if (!firmngin_audio_stream_id(_deviceId, _deviceKey, streamId, sizeof(streamId)))
+    if (!fng_audio_stream_id(_deviceId, _deviceKey, streamId, sizeof(streamId)))
         return "";
 
-    String hostAndBase = fng_substring(base, static_cast<int>(schemeEnd - base.c_str()) + 3);
+    FngText hostAndBase = fng_substring(base, static_cast<int>(schemeEnd - base.c_str()) + 3);
     while (fng_endsWith(hostAndBase, "/"))
         hostAndBase = fng_substring(hostAndBase, 0, static_cast<int>(hostAndBase.length()) - 1);
     if (hostAndBase.length() == 0)
@@ -968,7 +1001,7 @@ FirmnginI2s &Firmngin::setAudioInterface(const char *key, FirmnginI2sChip chip)
         for (auto &sink : _speakers)
             if (sink.key == key)
                 return sink.i2s.setChip(chip);
-        _speakers.push_back(SpeakerSink{String(key), FirmnginI2s(chip)});
+        _speakers.push_back(SpeakerSink{FngText(key), FirmnginI2s(chip)});
         return _speakers.back().i2s;
     }
     // Every output must be bound to an entity. An empty key gets a never-begun sink
@@ -999,7 +1032,7 @@ FirmnginI2s &Firmngin::setAudioInput(const char *key, FirmnginI2sChip chip)
             return recordingLocked;
         }
 #endif
-        _microphones.push_back(MicrophoneSource{String(key), FirmnginI2s(chip)});
+        _microphones.push_back(MicrophoneSource{FngText(key), FirmnginI2s(chip)});
 #if defined(ESP_PLATFORM)
         _audioAutoConnect = true;
         _audioAutoConnectAtMs = 0;
@@ -1076,7 +1109,7 @@ bool Firmngin::startAudioInput(const char *key)
     _audioInputStopRequested = false;
     _audioInputCancelRequested = false;
     _audioInputRecording = true;
-    if (xTaskCreate(_audioInputTask, "firmngin-mic", FIRMNGIN_AUDIO_INPUT_TASK_STACK,
+    if (xTaskCreate(_audioInputTask, "firmngin-mic", FNG_AUDIO_INPUT_TASK_STACK,
                     this, 2, &_audioInputTaskHandle) != pdPASS)
     {
         _finishAudioInput(true);
@@ -1110,7 +1143,7 @@ bool Firmngin::_sendAudioInputControl(const char *type, const char *entityKey, c
     if (ws == nullptr || !esp_websocket_client_is_connected(ws))
         return false;
     char payload[256];
-    firmngin_json::Builder builder(payload, sizeof(payload));
+    fng_json::Builder builder(payload, sizeof(payload));
     builder.reset();
     if (!builder.add("type", type) || !builder.add("entity_key", entityKey) ||
         !builder.add("capture_id", captureId))
@@ -1133,7 +1166,7 @@ void Firmngin::_finishAudioInput(bool cancelled)
 {
     if (!_audioInputRecording)
         return;
-    const String key = _activeMicrophone != nullptr ? _activeMicrophone->key : String();
+    const FngText key = _activeMicrophone != nullptr ? _activeMicrophone->key : FngText();
     if (_audioWs != nullptr && esp_websocket_client_is_connected(_audioWs))
         (void)_sendAudioInputControl(cancelled ? "audio.input.cancel" : "audio.input.end",
                                      key.c_str(), _audioInputCaptureId.c_str());
@@ -1166,7 +1199,7 @@ void Firmngin::_runAudioInput()
     const unsigned long startedAt = fng_now_ms();
     bool cancelled = false;
 
-    while (!_audioInputStopRequested && fng_now_ms() - startedAt < FIRMNGIN_AUDIO_INPUT_MAX_MS)
+    while (!_audioInputStopRequested && fng_now_ms() - startedAt < FNG_AUDIO_INPUT_MAX_MS)
     {
         MicrophoneSource *source = _activeMicrophone;
         if (source == nullptr || source->i2s.read(raw, sizeof(raw)) != sizeof(raw))
@@ -1174,8 +1207,8 @@ void Firmngin::_runAudioInput()
             cancelled = true;
             break;
         }
-        if (firmngin_audio_inmp441_to_mono_s16le(
-                raw, sizeof(raw), source->i2s.selectedChannel() == FIRMNGIN_I2S_RIGHT,
+        if (fng_audio_inmp441_to_mono_s16le(
+                raw, sizeof(raw), source->i2s.selectedChannel() == FNG_I2S_RIGHT,
                 pcm, sizeof(pcm)) != sizeof(pcm))
         {
             cancelled = true;
@@ -1192,7 +1225,7 @@ void Firmngin::_runAudioInput()
     }
 
     cancelled = cancelled || _audioInputCancelRequested;
-    const String entityKey = _activeMicrophone != nullptr ? _activeMicrophone->key : String();
+    const FngText entityKey = _activeMicrophone != nullptr ? _activeMicrophone->key : FngText();
     _finishAudioInput(cancelled);
     if (cancelled)
         _notifyAudioEvent(AUDIO_INPUT_ERROR, "audio input capture interrupted", entityKey.c_str());
@@ -1236,7 +1269,7 @@ bool Firmngin::_hasAudioInterfaceConfigured() const
     return false;
 }
 
-void Firmngin::_applyAudioStreamUrl(const String &url)
+void Firmngin::_applyAudioStreamUrl(const FngText &url)
 {
     if (url.length() == 0 || url == _runtimeAudioStreamUrl)
         return;
@@ -1280,7 +1313,7 @@ void Firmngin::_tryAutoConnectAudio()
 Firmngin &Firmngin::bindAudioEntity(const char *key, AudioStreamEventCallbackFunction handler)
 {
     if (key != nullptr && key[0] != '\0')
-        _audioEntityCallbacks[String(key)] = handler;
+        _audioEntityCallbacks[FngText(key)] = handler;
 #if defined(ESP_PLATFORM)
     if (!_audioKeepAlive)
     {
@@ -1304,7 +1337,7 @@ void Firmngin::_dispatchAudioEntity(const FirmnginAudioEventMessage &message)
                 entry.second(message.event, nullptr);
         return;
     }
-    auto it = _audioEntityCallbacks.find(String(key));
+    auto it = _audioEntityCallbacks.find(FngText(key));
     if (it == _audioEntityCallbacks.end() || !it->second)
         return;
     it->second(message.event, key);
@@ -1387,7 +1420,7 @@ bool Firmngin::_waitForAudioClock()
         return true;
     const unsigned long waitStart = fng_now_ms();
     while (static_cast<unsigned long>(time(nullptr)) < AUDIO_MIN_VALID_EPOCH &&
-           fng_now_ms() - waitStart < FIRMNGIN_NTP_SYNC_TIMEOUT_MS)
+           fng_now_ms() - waitStart < FNG_NTP_SYNC_TIMEOUT_MS)
         fng_delay_ms(50);
     return static_cast<unsigned long>(time(nullptr)) >= AUDIO_MIN_VALID_EPOCH;
 }
@@ -1396,7 +1429,7 @@ bool Firmngin::_buildAudioWsHeaders()
 {
     _audioHeaders = "";
     if (_audioToken.length() > 0)
-        _audioHeaders += String("Authorization: Bearer ") + _audioToken + "\r\n";
+        _audioHeaders += FngText("Authorization: Bearer ") + _audioToken + "\r\n";
 
     if (_deviceId == nullptr || _deviceKey == nullptr ||
         strlen(_deviceId) == 0 || strlen(_deviceKey) == 0)
@@ -1409,17 +1442,17 @@ bool Firmngin::_buildAudioWsHeaders()
     }
 
     const unsigned long now = static_cast<unsigned long>(time(nullptr));
-    const String path = audioStreamPath(_audioUrl);
+    const FngText path = audioStreamPath(_audioUrl);
     char message[AUDIO_AUTH_MESSAGE_MAX];
     if (path.length() == 0 ||
-        !firmngin_audio_ws_auth_message(_deviceId, String(now).c_str(), path.c_str(), message, sizeof(message)))
+        !fng_audio_ws_auth_message(_deviceId, FngText(now).c_str(), path.c_str(), message, sizeof(message)))
     {
         _notifyAudioEvent(AUDIO_ERROR, "audio stream url has no usable path");
         return false;
     }
-    _audioHeaders += String("X-Device-ID: ") + _deviceId + "\r\n";
-    _audioHeaders += String("X-Device-Timestamp: ") + String(now) + "\r\n";
-    _audioHeaders += String("X-Device-Signature: ") + firmngin_hmac_sha256_hex(_deviceKey, message) + "\r\n";
+    _audioHeaders += FngText("X-Device-ID: ") + _deviceId + "\r\n";
+    _audioHeaders += FngText("X-Device-Timestamp: ") + FngText(now) + "\r\n";
+    _audioHeaders += FngText("X-Device-Signature: ") + fng_hmac_sha256_hex(_deviceKey, message) + "\r\n";
     return true;
 }
 
@@ -1476,12 +1509,12 @@ bool Firmngin::openAudioStream(const FirmnginAudioConfig &config, AudioChunkCall
                                AudioStreamEventCallbackFunction onEvent)
 {
     // Copy strings before closeAudioStream(): callers may point config.url/token at a
-    // String owned by this instance, while the native client keeps its own pointers.
-    String resolvedURL = config.url != nullptr && config.url[0] != '\0'
-                             ? String(config.url)
+    // FngText owned by this instance, while the native client keeps its own pointers.
+    FngText resolvedURL = config.url != nullptr && config.url[0] != '\0'
+                             ? FngText(config.url)
                              : _resolveAudioStreamUrl();
-    String resolvedToken = config.token != nullptr
-                               ? String(config.token)
+    FngText resolvedToken = config.token != nullptr
+                               ? FngText(config.token)
                                : _runtimeAudioStreamToken;
 
     closeAudioStream();
@@ -1547,7 +1580,7 @@ bool Firmngin::openAudioStream(const FirmnginAudioConfig &config, AudioChunkCall
     _audioEndPending = false;
 
     _audioRx = xStreamBufferCreate(AUDIO_FRAME_BYTES * _audioBufferFrames, 1);
-    _audioEvents = xQueueCreate(FIRMNGIN_AUDIO_EVENT_QUEUE_LEN, sizeof(FirmnginAudioEventMessage));
+    _audioEvents = xQueueCreate(FNG_AUDIO_EVENT_QUEUE_LEN, sizeof(FirmnginAudioEventMessage));
     if (_audioRx == nullptr || _audioEvents == nullptr)
     {
         _releaseAudioQueues();
@@ -1621,7 +1654,7 @@ bool ActiveSession::endSession()
 // The wire key is the pin number (Entity(int)), so remember those values here:
 // `entity(pin)` then reports the server's state right after a reconnect instead of
 // staying empty until the first command or the first report from the sketch.
-static void collectInitEntityValues(const String &entitiesJson, std::map<String, String> &out)
+static void collectInitEntityValues(const FngText &entitiesJson, std::map<FngText, FngText> &out, const std::set<FngText> &dirty)
 {
     const char *p = entitiesJson.c_str();
     const char *end = p + entitiesJson.length();
@@ -1633,20 +1666,22 @@ static void collectInitEntityValues(const String &entitiesJson, std::map<String,
         const char *objEnd = strchr(objStart, '}');
         if (objEnd == nullptr || objEnd >= end)
             break;
-        firmngin_json::Parser entry(objStart, static_cast<size_t>(objEnd - objStart) + 1);
+        fng_json::Parser entry(objStart, static_cast<size_t>(objEnd - objStart) + 1);
         if (entry.has("p") && entry.has("v"))
         {
             const int pin = entry.getInt("p", -1);
             char value[64] = {0};
             entry.getString("v", value, sizeof(value));
-            if (pin >= 0)
-                out[String(pin)] = String(value);
+            // A key the device already changed locally (command applied this
+            // boot) is newer than anything this init snapshot can carry.
+            if (pin >= 0 && dirty.find(FngText(pin)) == dirty.end())
+                out[FngText(pin)] = FngText(value);
         }
         p = objEnd + 1;
     }
 }
 
-static String findInitAudioStreamUrl(const String &entitiesJson)
+static FngText findInitAudioStreamUrl(const FngText &entitiesJson)
 {
     // Every audio entity carries the device-wide stream URL in its value instead
     // of a pin. Accept input (t=5) as well as output (t=6), so a microphone-only
@@ -1662,24 +1697,24 @@ static String findInitAudioStreamUrl(const String &entitiesJson)
         const char *objEnd = strchr(objStart, '}');
         if (objEnd == nullptr || objEnd >= end)
             break;
-        firmngin_json::Parser entry(objStart, static_cast<size_t>(objEnd - objStart) + 1);
+        fng_json::Parser entry(objStart, static_cast<size_t>(objEnd - objStart) + 1);
         const int type = entry.getInt("t", 0);
         if (type == 5 || type == 6)
         {
             // current_value remains the device-wide WebSocket endpoint. The latest
             // recording is stored separately in audio_clip_url, so only accept an
             // actual ws(s) URL here.
-            char url[FIRMNGIN_AUDIO_STREAM_URL_MAX];
+            char url[FNG_AUDIO_STREAM_URL_MAX];
             if (entry.getString("v", url, sizeof(url)) > 0 &&
                 fng_isWsSchemeC(url))
-                return String(url);
+                return FngText(url);
         }
         p = objEnd + 1;
     }
-    return String();
+    return FngText();
 }
 
-Inits::Inits(const String &jsonPayload)
+Inits::Inits(const FngText &jsonPayload)
 {
     _valid = false;
     _entitiesJson = "";
@@ -1692,23 +1727,23 @@ Inits::Inits(const String &jsonPayload)
     _deviceLocalEndFlag = 0;
     _rawPayload = jsonPayload;
 
-    firmngin_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
+    fng_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
     char buf[128];
 
     size_t rawLen = 0;
     const char *raw = p.getRaw("e", rawLen);
     if (raw != nullptr && rawLen > 0)
     {
-        _entitiesJson = fng_substring(String(raw), 0, static_cast<int>(rawLen));
+        _entitiesJson = FngText(raw, rawLen);
         _audioStreamUrl = findInitAudioStreamUrl(_entitiesJson);
     }
     if (p.getString("m", buf, sizeof(buf)) > 0)
     {
-        _merchantStatus = String(buf);
+        _merchantStatus = FngText(buf);
     }
     if (p.getString("oid", buf, sizeof(buf)) > 0)
     {
-        _activeOrderId = String(buf);
+        _activeOrderId = FngText(buf);
     }
     _verificationFlag = p.getInt("vf", 0);
     _modeFlag = p.getInt("md", 1);
@@ -1726,24 +1761,24 @@ Inits::Inits(const String &jsonPayload)
 }
 
 // DeviceStates constructor: parses ds JSON automatically
-DeviceStates::DeviceStates(const String &jsonPayload)
+DeviceStates::DeviceStates(const FngText &jsonPayload)
 {
     _valid = false;
     _state = "";
     _rawPayload = jsonPayload;
 
-    firmngin_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
+    fng_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
     char buf[64];
 
     if (p.getString("s", buf, sizeof(buf)) > 0)
     {
-        _state = String(buf);
+        _state = FngText(buf);
         _valid = true;
     }
 }
 
 // Usages constructor: parses ur, le, or nl JSON automatically
-Usages::Usages(const String &jsonPayload)
+Usages::Usages(const FngText &jsonPayload)
 {
     _valid = false;
     _used = 0;
@@ -1756,7 +1791,7 @@ Usages::Usages(const String &jsonPayload)
     _isLimitExceeded = false;
     _rawPayload = jsonPayload;
 
-    firmngin_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
+    fng_json::Parser p(jsonPayload.c_str(), jsonPayload.length());
     char buf[64];
 
     _used = p.getInt("u", 0);
@@ -1765,11 +1800,11 @@ Usages::Usages(const String &jsonPayload)
     _percentage = p.getInt("pct", 0);
     if (p.getString("ra", buf, sizeof(buf)) > 0)
     {
-        _resetAt = String(buf);
+        _resetAt = FngText(buf);
     }
     if (p.getString("g", buf, sizeof(buf)) > 0)
     {
-        _granularity = String(buf);
+        _granularity = FngText(buf);
     }
 
     _valid = p.has("u") || p.has("l");
@@ -1790,10 +1825,12 @@ void Firmngin::loop()
     }
 #endif
 
+    // Rollback evaluation/reporting runs even before identity/network are
+    // ready; confirmation itself is gated inside _otaRollbackLoop().
+    _otaRollbackLoop();
+
     if (!PLATFORM_SUPPORTED || !_securityReady || !_networkReady())
         return;
-
-    _otaRollbackLoop();
 
     if (_ntpSyncStartMs > 0 && !_ntpSynced)
     {
@@ -1804,21 +1841,18 @@ void Firmngin::loop()
         }
     }
 
-    static unsigned long lastReconnectAttempt = 0;
-    static unsigned long backoffDelay = 2000;
-
     _drainMqttInbox();
     if (!_mqttIsConnected())
     {
         if (!_mqttIsStarted())
         {
             unsigned long now = fng_now_ms();
-            if (now - lastReconnectAttempt > backoffDelay)
+            if (now - _reconnectAttemptMs > _reconnectBackoffMs)
             {
-                lastReconnectAttempt = now;
-                backoffDelay = std::min(backoffDelay * 2, 15000UL);
+                _reconnectAttemptMs = now;
+                _reconnectBackoffMs = std::min(_reconnectBackoffMs * 2, 15000UL);
                 if (connectServer())
-                    backoffDelay = 2000UL;
+                    _reconnectBackoffMs = 2000UL;
             }
         }
     }
@@ -1838,6 +1872,7 @@ void Firmngin::_otaRollbackSetup()
 {
     _otaBootStartMs = fng_now_ms();
 #if defined(ESP_PLATFORM)
+    fngOtaArmDeadlineIfRunning();
     _otaRollbackReady = _otaPrefs.begin("fngin_ota", false);
     if (!_otaRollbackReady)
     {
@@ -1848,26 +1883,41 @@ void Firmngin::_otaRollbackSetup()
     _otaRollbackPending = _otaPrefs.getBool("pending", false);
     _otaRollbackBootCount = _otaPrefs.getUChar("boot_cnt", 0);
     _otaPendingPartition = _otaPrefs.getUInt("target_part", 0);
+    _otaSecurityVersion = _otaPrefs.getUInt("sec_ver", 0);
+    _otaNextSecurityVersion = _otaPrefs.getUInt("sec_next", 0);
+    _otaConfirmMarked = _otaPrefs.getBool("sec_ok", false);
     _otaBootFirmwareID = _otaPrefs.getString("firmware_id", "");
+    _otaImagePendingVerify = false;
+    _otaImageConfirmed = false;
+    fngOtaReadRunningImageState(_otaImagePendingVerify, _otaImageConfirmed);
     // A report survives reset until the QoS 1 outbox has drained. Never load a
     // completion while the candidate is still pending confirmation.
     _otaBootReportStatus = _otaPrefs.getString("boot_report", "");
     _otaBootReportMessage = _otaPrefs.getString("boot_message", "");
-    if (_otaRollbackPending && _otaBootReportStatus == "completed")
+    _otaBootReportCode = _otaPrefs.getString("boot_code", "");
+    _otaBootPendingReported = false;
+    if (_otaRollbackPending &&
+        (_otaBootReportStatus == "completed" || _otaBootReportStatus == "confirmed"))
     {
         _otaBootReportStatus = "";
         _otaBootReportMessage = "";
+        _otaBootReportCode = "";
     }
     if (!_otaRollbackPending && _otaLastOkVersion.length() == 0 && _firmwareVersion.length() > 0)
         _otaLastOkVersion = _firmwareVersion;
 #endif
 
+    const int candidatePartition = _otaRunningCandidatePartition();
     OtaRollbackState st;
     st.lastOkVersion = _otaLastOkVersion.c_str();
     st.pending = _otaRollbackPending;
     st.bootCount = _otaRollbackBootCount;
+    st.healthCheck = _otaHealthCheck;
+    st.healthCtx = _otaHealthCtx;
+    st.imagePendingVerify = _otaImagePendingVerify;
+    st.confirmReady = false; // uptime is 0 here; confirmation cannot run yet
 
-    OtaRollbackResult res = firmngin_ota_rollback_decide(_firmwareVersion.c_str(), st, 0, _otaRunningCandidatePartition());
+    OtaRollbackResult res = fng_ota_rollback_decide(_firmwareVersion.c_str(), st, 0, candidatePartition);
     _otaRollbackBootCount = res.nextBootCount;
     if (res.clearPending)
         _otaRollbackPending = false;
@@ -1878,13 +1928,46 @@ void Firmngin::_otaRollbackSetup()
     case OTA_RB_REPORT_ROLLED_BACK:
         _otaBootReportStatus = "rolled_back";
         _otaBootReportMessage = "Reverted to " + _firmwareVersion;
+        _otaBootReportCode = FNG_OTA_CODE_ROLLED_BACK;
         break;
     case OTA_RB_REPORT_BOOT_FAILED:
         _otaBootReportStatus = "boot_failed";
-        _otaBootReportMessage = "Firmware failed to boot " + String(OTA_ROLLBACK_MAX_BOOTS) + " times";
+        _otaBootReportMessage = "Firmware failed to boot " + FngText(OTA_ROLLBACK_MAX_BOOTS) + " times";
+        _otaBootReportCode = FNG_OTA_CODE_BOOT_TIMEOUT;
         break;
     default:
         break;
+    }
+    const bool rolledBack = res.action == OTA_RB_REPORT_ROLLED_BACK;
+    // Power loss after mark_app_valid succeeded: hardware state is VALID while
+    // NVS still holds pending + sec_ok. Finish confirmation and promote sec_next.
+    const bool finishConfirmed = _otaRollbackPending && candidatePartition == 1 &&
+                                 _otaImageConfirmed && _otaConfirmMarked;
+    OtaSecurityVersionState sv;
+    sv.installed = _otaSecurityVersion;
+    sv.candidate = _otaNextSecurityVersion;
+    sv.pending = _otaRollbackPending;
+    sv.candidatePartition = candidatePartition;
+    sv.imageConfirmed = _otaImageConfirmed;
+    sv.confirmMarked = _otaConfirmMarked;
+    sv.discardCandidate = rolledBack;
+    OtaSecurityVersionResult svr = fng_ota_security_version_decide(sv);
+    if (svr.installed > _otaSecurityVersion)
+        _otaSecurityVersion = svr.installed; // sec_ver never decreases
+    if (svr.clearCandidate || rolledBack)
+    {
+        _otaNextSecurityVersion = 0;
+        _otaConfirmMarked = false;
+    }
+    if (finishConfirmed)
+    {
+        _otaRollbackPending = false;
+        _otaLastOkVersion = _firmwareVersion;
+        _otaRollbackBootCount = 0;
+        _otaBootReportStatus = "confirmed";
+        _otaBootReportMessage = "Firmware boot confirmed";
+        _otaBootReportCode = "";
+        _otaConfirmMarked = false;
     }
     // Save a terminal report before clearing pending so a reset cannot lose it.
     if (_otaBootReportStatus.length() > 0 && !_persistOtaBootReport())
@@ -1912,9 +1995,18 @@ bool Firmngin::_persistOtaBootReport()
     if (!_otaRollbackReady || _otaBootReportStatus.length() == 0)
         return false;
     // Write the status last; it is the commit marker for a complete report.
-    if (_otaPrefs.putString("boot_message", _otaBootReportMessage) == 0)
+    if (_otaPrefs.putString("boot_message", _otaBootReportMessage.c_str()) == 0)
         return false;
-    return _otaPrefs.putString("boot_report", _otaBootReportStatus) > 0;
+    if (_otaBootReportCode.length() > 0)
+    {
+        if (_otaPrefs.putString("boot_code", _otaBootReportCode.c_str()) == 0)
+            return false;
+    }
+    else if (_otaPrefs.isKey("boot_code") && !_otaPrefs.remove("boot_code"))
+    {
+        return false;
+    }
+    return _otaPrefs.putString("boot_report", _otaBootReportStatus.c_str()) > 0;
 #else
     return true;
 #endif
@@ -1923,11 +2015,12 @@ bool Firmngin::_persistOtaBootReport()
 bool Firmngin::_clearOtaBootReport()
 {
 #if defined(ESP_PLATFORM)
-    if (!_otaRollbackReady || !firmngin_clear_ota_boot_report(_otaPrefs))
+    if (!_otaRollbackReady || !fng_clear_ota_boot_report(_otaPrefs))
         return false;
 #endif
     _otaBootReportStatus = "";
     _otaBootReportMessage = "";
+    _otaBootReportCode = "";
     _otaRollbackReportPublished = false;
     _otaBootReportRetryMs = 0;
     return true;
@@ -1950,9 +2043,15 @@ void Firmngin::_otaRollbackLoop()
             (_otaBootReportRetryMs == 0 || fng_now_ms() - _otaBootReportRetryMs >= 5000UL))
         {
             _otaBootReportRetryMs = fng_now_ms();
-            const String activeFirmwareID = _otaFirmwareID;
+            const FngText activeFirmwareID = _otaFirmwareID;
             _otaFirmwareID = _otaBootFirmwareID;
-            _otaRollbackReportPublished = publishOTAStatus(_otaBootReportStatus.c_str(), _otaBootReportMessage.c_str());
+            const char *bootCode = _otaBootReportCode.length() > 0 ? _otaBootReportCode.c_str() : nullptr;
+            if (bootCode == nullptr && _otaBootReportStatus == "rolled_back")
+                bootCode = FNG_OTA_CODE_ROLLED_BACK;
+            else if (bootCode == nullptr && _otaBootReportStatus == "boot_failed")
+                bootCode = FNG_OTA_CODE_BOOT_TIMEOUT;
+            _otaRollbackReportPublished = publishOTAStatus(_otaBootReportStatus.c_str(), _otaBootReportMessage.c_str(),
+                                                           nullptr, -1, bootCode);
             _otaFirmwareID = activeFirmwareID;
         }
         else if (_otaRollbackReportPublished && _mqtt != nullptr &&
@@ -1962,57 +2061,189 @@ void Firmngin::_otaRollbackLoop()
         }
     }
 
-    // Mark the running firmware valid once it has been stable for the grace period.
-    if (_otaRollbackPending && !_otaRollbackMarkAttemptedThisBoot &&
-        fng_now_ms() - _otaBootStartMs >= OTA_ROLLBACK_BOOT_OK_MS)
+    // Announce the pending candidate once per boot, before the grace-period
+    // confirmation; the server needs the attempt even if the device resets.
+    if (_otaRollbackPending && !_otaBootPendingReported && _otaBootReportStatus.length() == 0 &&
+        _mqttIsConnected() &&
+        (_otaBootReportRetryMs == 0 || fng_now_ms() - _otaBootReportRetryMs >= 5000UL))
     {
-        OtaRollbackState st;
-        st.lastOkVersion = _otaLastOkVersion.c_str();
-        st.pending = _otaRollbackPending;
-        st.bootCount = _otaRollbackBootCount;
+        _otaBootReportRetryMs = fng_now_ms();
+        const char *artifactId = _otaBootFirmwareID.length() > 0 ? _otaBootFirmwareID.c_str() : nullptr;
+        _otaBootPendingReported = publishOTAStatus("boot_pending", "Firmware boot pending confirmation", artifactId);
+        if (!_otaBootPendingReported)
+            _Debug("OTA rollback: boot_pending report failed");
+    }
 
-        OtaRollbackResult res = firmngin_ota_rollback_decide(_firmwareVersion.c_str(), st, fng_now_ms() - _otaBootStartMs, _otaRunningCandidatePartition());
-        if (res.action == OTA_RB_MARK_VALID)
+    // Deadline reached but the bootloader cannot roll back: keep running and
+    // report once the server link is available.
+    if (g_fngOtaDeadlineBlocked.load() && !_otaDeadlineReported)
+    {
+        _Debug("OTA rollback: boot confirmation timed out; rollback is not possible");
+        if (_mqttIsConnected())
         {
-            _otaRollbackMarkAttemptedThisBoot = true;
-#if defined(ESP_PLATFORM)
-            if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK)
-            {
-                _otaBootReportStatus = "failed";
-                _otaBootReportMessage = "Firmware boot confirmation failed";
-                _otaRollbackReportPublished = false;
-                _otaBootReportRetryMs = 0;
-                _persistOtaBootReport();
-                _Debug("OTA rollback: failed to mark running firmware valid");
-                return;
-            }
-#endif
-            _otaBootReportStatus = "completed";
-            _otaBootReportMessage = "Firmware boot confirmed";
-            _otaRollbackReportPublished = false;
-            _otaBootReportRetryMs = 0;
-            if (!_persistOtaBootReport())
-            {
-                _otaBootReportStatus = "failed";
-                _otaBootReportMessage = "Boot confirmation report could not be saved";
-                _persistOtaBootReport();
-                _Debug("OTA rollback: failed to persist boot confirmation report");
-                return;
-            }
-            _otaRollbackPending = false;
-            _otaLastOkVersion = _firmwareVersion;
-            _otaRollbackBootCount = 0;
-            if (!_persistOtaRollbackState())
-            {
-                _otaBootReportStatus = "failed";
-                _otaBootReportMessage = "Rollback state could not be saved";
-                _persistOtaBootReport();
-                _Debug("OTA rollback: failed to persist confirmed firmware state");
-                return;
-            }
-            _Debug("OTA rollback: running firmware marked valid");
+            publishOTAStatus("failed", "Firmware boot confirmation timed out; rollback is not possible",
+                             nullptr, -1, FNG_OTA_CODE_BOOT_TIMEOUT);
+            _otaDeadlineReported = true;
         }
     }
+
+    if ((!_otaRollbackPending && !_otaImagePendingVerify) || _otaRollbackMarkAttemptedThisBoot)
+        return;
+
+    const unsigned long uptimeMs = fng_now_ms() - _otaBootStartMs;
+    if (uptimeMs < OTA_ROLLBACK_BOOT_OK_MS)
+        return;
+
+    // The health callback may do real checks; evaluate it at most once a second.
+    if (_otaHealthCheck != nullptr)
+    {
+        const unsigned long nowMs = fng_now_ms();
+        if (nowMs - _otaHealthCheckMs < 1000UL)
+            return;
+        _otaHealthCheckMs = nowMs;
+    }
+
+    OtaRollbackState st;
+    st.lastOkVersion = _otaLastOkVersion.c_str();
+    st.pending = _otaRollbackPending;
+    st.bootCount = _otaRollbackBootCount;
+    st.healthCheck = _otaHealthCheck;
+    st.healthCtx = _otaHealthCtx;
+    st.imagePendingVerify = _otaImagePendingVerify;
+    st.confirmReady = _securityReady && _networkReady();
+    st.serverReached = _mqttServerReached.load();
+    if (uptimeMs >= FIRMNGIN_OTA_CONFIRM_TIMEOUT_MS)
+        st.rollbackPossible = esp_ota_check_rollback_is_possible();
+
+    OtaRollbackResult res = fng_ota_rollback_decide(_firmwareVersion.c_str(), st, uptimeMs, _otaRunningCandidatePartition());
+    if (res.action == OTA_RB_REVERT)
+    {
+        if (fngOtaHandleDeadlineRollback())
+        {
+            _otaRollbackMarkAttemptedThisBoot = true;
+            return;
+        }
+        fngOtaReadRunningImageState(_otaImagePendingVerify, _otaImageConfirmed);
+        return;
+    }
+    if (res.action == OTA_RB_REPORT_CONFIRM_TIMEOUT)
+    {
+        g_fngOtaDeadlineBlocked.store(true);
+        _otaRollbackMarkAttemptedThisBoot = true;
+        return;
+    }
+    if (res.action != OTA_RB_MARK_VALID)
+        return;
+
+    SemaphoreHandle_t lock = fngOtaConfirmLock();
+    if (lock == nullptr || xSemaphoreTake(lock, 0) != pdTRUE)
+        return;
+
+    _otaRollbackMarkAttemptedThisBoot = true;
+    const bool tracked = _otaRollbackPending;
+    if (tracked)
+    {
+        // Durable intent before mark_app_valid so a power loss between mark
+        // valid and the sec_ver write can finish the promotion on the next boot.
+        _otaConfirmMarked = true;
+        if (!_persistOtaRollbackState())
+        {
+            _otaConfirmMarked = false;
+            xSemaphoreGive(lock);
+            _otaBootReportStatus = "failed";
+            _otaBootReportMessage = "Rollback state could not be saved";
+            _otaBootReportCode = FNG_OTA_CODE_FLASH_WRITE;
+            _otaRollbackReportPublished = false;
+            _otaBootReportRetryMs = 0;
+            _persistOtaBootReport();
+            _Debug("OTA rollback: failed to persist confirmation state");
+            return;
+        }
+    }
+    const esp_err_t markResult = esp_ota_mark_app_valid_cancel_rollback();
+    xSemaphoreGive(lock);
+    if (markResult != ESP_OK)
+    {
+        if (tracked)
+        {
+            OtaSecurityVersionState sv;
+            sv.installed = _otaSecurityVersion;
+            sv.candidate = _otaNextSecurityVersion;
+            sv.pending = true;
+            sv.candidatePartition = _otaRunningCandidatePartition();
+            sv.discardCandidate = true;
+            OtaSecurityVersionResult svr = fng_ota_security_version_decide(sv);
+            if (svr.installed > _otaSecurityVersion)
+                _otaSecurityVersion = svr.installed;
+            _otaNextSecurityVersion = 0;
+            _otaConfirmMarked = false;
+            _otaBootReportStatus = "failed";
+            _otaBootReportMessage = "Firmware boot confirmation failed";
+            _otaBootReportCode = FNG_OTA_CODE_HEALTH_CHECK_FAILED;
+            _otaRollbackReportPublished = false;
+            _otaBootReportRetryMs = 0;
+            _persistOtaBootReport();
+            _persistOtaRollbackState();
+        }
+        _Debug("OTA rollback: failed to mark running firmware valid");
+        return;
+    }
+    _otaImagePendingVerify = false;
+    _otaImageConfirmed = true;
+
+    if (!tracked)
+    {
+        // Foreign pending image (ArduinoOTA/Update.h): confirmed under the same
+        // health rules; no OTA artifact report exists for it.
+        _otaLastOkVersion = _firmwareVersion;
+        _otaRollbackBootCount = 0;
+        _persistOtaRollbackState();
+        _Debug("OTA rollback: pending image confirmed");
+        return;
+    }
+
+    // mark_app_valid succeeded: only now may the durable sec_ver be raised.
+    OtaSecurityVersionState sv;
+    sv.installed = _otaSecurityVersion;
+    sv.candidate = _otaNextSecurityVersion;
+    sv.pending = true;
+    sv.candidatePartition = _otaRunningCandidatePartition();
+    sv.imageConfirmed = true;
+    sv.confirmMarked = true;
+    OtaSecurityVersionResult svr = fng_ota_security_version_decide(sv);
+    if (svr.installed > _otaSecurityVersion)
+        _otaSecurityVersion = svr.installed;
+    // The confirmed candidate is consumed regardless of which fields changed.
+    _otaNextSecurityVersion = 0;
+    _otaConfirmMarked = false;
+
+    _otaBootReportStatus = "confirmed";
+    _otaBootReportMessage = "Firmware boot confirmed";
+    _otaBootReportCode = "";
+    _otaRollbackReportPublished = false;
+    _otaBootReportRetryMs = 0;
+    if (!_persistOtaBootReport())
+    {
+        _otaBootReportStatus = "failed";
+        _otaBootReportMessage = "Boot confirmation report could not be saved";
+        _otaBootReportCode = FNG_OTA_CODE_FLASH_WRITE;
+        _persistOtaBootReport();
+        _Debug("OTA rollback: failed to persist boot confirmation report");
+        return;
+    }
+    _otaRollbackPending = false;
+    _otaLastOkVersion = _firmwareVersion;
+    _otaRollbackBootCount = 0;
+    if (!_persistOtaRollbackState())
+    {
+        _otaBootReportStatus = "failed";
+        _otaBootReportMessage = "Rollback state could not be saved";
+        _otaBootReportCode = FNG_OTA_CODE_FLASH_WRITE;
+        _persistOtaBootReport();
+        _Debug("OTA rollback: failed to persist confirmed firmware state");
+        return;
+    }
+    _Debug("OTA rollback: running firmware marked valid");
 #endif
 }
 
@@ -2025,30 +2256,70 @@ bool Firmngin::_persistOtaRollbackState()
         if (!_otaRollbackReady)
             return false;
     }
-    const size_t versionBytes = _otaPrefs.putString("last_ok", _otaLastOkVersion);
+    const size_t versionBytes = _otaPrefs.putString("last_ok", _otaLastOkVersion.c_str());
     const size_t bootCountBytes = _otaPrefs.putUChar("boot_cnt", (uint8_t)_otaRollbackBootCount);
-    if (versionBytes == 0 || bootCountBytes == 0)
+    const size_t securityVersionBytes = _otaPrefs.putUInt("sec_ver", _otaSecurityVersion);
+    if (versionBytes == 0 || bootCountBytes == 0 || securityVersionBytes == 0)
         return false;
-    if (_otaRollbackPending &&
-        (_otaPrefs.putUInt("target_part", _otaPendingPartition) == 0 ||
-         (_otaBootFirmwareID.length() > 0 && _otaPrefs.putString("firmware_id", _otaBootFirmwareID) == 0)))
-        return false;
-    // Commit pending only after its partition and artifact identity are durable.
+    if (_otaRollbackPending)
+    {
+        if (_otaPrefs.putUInt("target_part", _otaPendingPartition) == 0 ||
+            (_otaBootFirmwareID.length() > 0 && _otaPrefs.putString("firmware_id", _otaBootFirmwareID.c_str()) == 0))
+            return false;
+        if (_otaNextSecurityVersion > 0)
+        {
+            if (_otaPrefs.putUInt("sec_next", _otaNextSecurityVersion) == 0)
+                return false;
+        }
+        else if (_otaPrefs.isKey("sec_next") && !_otaPrefs.remove("sec_next"))
+        {
+            return false;
+        }
+        if (_otaConfirmMarked)
+        {
+            if (_otaPrefs.putBool("sec_ok", true) == 0)
+                return false;
+        }
+        else if (_otaPrefs.isKey("sec_ok") && !_otaPrefs.remove("sec_ok"))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        if (_otaPrefs.isKey("sec_next") && !_otaPrefs.remove("sec_next"))
+            return false;
+        if (_otaPrefs.isKey("sec_ok") && !_otaPrefs.remove("sec_ok"))
+            return false;
+    }
+    // Commit pending only after its partition, artifact and security version
+    // are durable (and stale candidate keys are gone once pending is false).
     return _otaPrefs.putBool("pending", _otaRollbackPending) > 0;
 #else
     return true;
 #endif
 }
 
-void Firmngin::_Debug(String message, bool newLine)
+// The const char* overload is the one literal call sites hit: it returns before
+// any FngText is built, so a silent device pays nothing for its debug lines.
+void Firmngin::_Debug(const char *message, bool newLine)
 {
-    if (_debug)
-    {
-        if (newLine)
-            Console.println(message);
-        else
-            Console.print(message);
-    }
+    if (!_debug)
+        return;
+    if (newLine)
+        Console.println(message);
+    else
+        Console.print(message);
+}
+
+void Firmngin::_Debug(const FngText &message, bool newLine)
+{
+    if (!_debug)
+        return;
+    if (newLine)
+        Console.println(message);
+    else
+        Console.print(message);
 }
 
 void Firmngin::printf(const char *fmt, ...)
@@ -2060,7 +2331,20 @@ void Firmngin::printf(const char *fmt, ...)
     va_end(args);
     if (n <= 0)
         return;
+    // n is the untruncated length; clamp to what actually fit in buf.
+    size_t len = n < (int)sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1;
+    // printf lines end with Serial's newline; a trailing \n must close the
+    // CloudLog line, otherwise the ring never receives a completed line and
+    // loop() has nothing to publish.
+    bool endsNewline = len > 0 && buf[len - 1] == '\n';
+    if (endsNewline)
+        --len;
+    if (len > 0 && buf[len - 1] == '\r')
+        --len;
+    buf[len] = '\0';
     cloudlog.print(buf);
+    if (endsNewline)
+        cloudlog.println();
 }
 
 // Sink the CloudLog ring drains into. Rate limits the publish to once per
@@ -2085,12 +2369,12 @@ bool Firmngin::_cloudLogSink(const char *line, unsigned long tsMs, void *user)
     snprintf(tsBuf, sizeof(tsBuf), "%lu", static_cast<unsigned long>(tsMs));
 
     char buf[FNG_CLOUDLOG_LINE_MAX * 2 + 64];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
     if (!b.addRaw("t", tsBuf))
         return false;
     char escaped[FNG_CLOUDLOG_LINE_MAX * 2];
-    firmngin_json::_jsonEscape(line, escaped, sizeof(escaped));
+    fng_json::_jsonEscape(line, escaped, sizeof(escaped));
     char quoted[FNG_CLOUDLOG_LINE_MAX * 2 + 2];
     const size_t escLen = strlen(escaped);
     quoted[0] = '"';
@@ -2153,10 +2437,12 @@ bool Firmngin::_healthPublish(size_t length)
 {
     if (length == 0 || length >= sizeof(_healthBuf) || !_mqttIsConnected())
         return false;
-    const String topic = String("/d/") + _deviceId + "/" + FNG_HEALTH_TOPIC_SUFFIX;
+    char topic[FNG_TOPIC_MAX];
+    if (!fng_topic(topic, sizeof(topic), "d", _deviceId, FNG_HEALTH_TOPIC_SUFFIX))
+        return false;
     // queueable=false: a health message describes the moment it was taken, so the
     // offline queue (which replays after a reconnect) must never hold one.
-    return _publishPayload(topic.c_str(), _healthBuf, false, false);
+    return _publishPayload(topic, _healthBuf, false, false);
 }
 
 void Firmngin::setDebug(bool debug)
@@ -2234,8 +2520,8 @@ static bool decryptE2EE(const uint8_t *packet, size_t packetLen, const uint8_t *
 {
     *plainLen = 0;
 
-    // Minimum: 12 bytes nonce + 16 bytes tag
-    if (packetLen < 28)
+    // Minimum: nonce + tag, with no ciphertext
+    if (packetLen < FNG_E2EE_OVERHEAD)
         return false;
 
     const uint8_t *iv = packet;
@@ -2301,27 +2587,87 @@ static bool decryptE2EE(const uint8_t *packet, size_t packetLen, const uint8_t *
 #endif
 }
 
-void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
+void Firmngin::_applyConnectOutputs(const FngText &payload, uint32_t receivedSession)
 {
-    String payloadStr;
+#if defined(ESP_PLATFORM)
+    if (!_mqttIsConnected() || receivedSession != _mqttSession.load())
+    {
+        if (_debug) Console.println("[FNG_DEBUG] Restore skipped: this dashboard state belongs to a previous connection");
+        return;
+    }
+    if (!_connectSync.takeInit(receivedSession, fng_now_ms()))
+    {
+        if (_debug)
+            Console.println(_connectSync.restoresOutputs()
+                                ? "[FNG_DEBUG] Restore skipped: dashboard state arrived too late (over 5s). Outputs keep their current state"
+                                : "[FNG_DEBUG] Outputs keep their current state (setSyncOnConnect is off)");
+        return;
+    }
+
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        cJSON_ParseWithOpts(payload.c_str(), nullptr, true), &cJSON_Delete);
+    if (!root || !cJSON_IsObject(root.get())) return;
+    const cJSON *entries = cJSON_GetObjectItemCaseSensitive(root.get(), "e");
+    if (!cJSON_IsArray(entries)) return;
+    for (const cJSON *entry = entries->child; entry; entry = entry->next)
+    {
+        if (!_mqttIsConnected() || receivedSession != _mqttSession.load()) return;
+        const cJSON *pin = cJSON_GetObjectItemCaseSensitive(entry, "p");
+        const cJSON *type = cJSON_GetObjectItemCaseSensitive(entry, "t");
+        const cJSON *raw = cJSON_GetObjectItemCaseSensitive(entry, "v");
+        if (!cJSON_IsNumber(pin) || pin->valueint < 0 || pin->valuedouble != pin->valueint ||
+            !cJSON_IsNumber(type) || type->valuedouble != type->valueint ||
+            !cJSON_IsString(raw)) continue;
+
+        const FngText key(pin->valueint);
+        const auto handler = _entityCallbacks.find(key);
+        FngText value;
+        if (handler == _entityCallbacks.end() || !handler->second)
+        {
+            if (_debug) Console.printf("[FNG_DEBUG] Pin %s not restored: no ON_ENTITY handler in the sketch\n", key.c_str());
+            continue;
+        }
+        if (!_connectSync.output(key, type->valueint, raw->valuestring, value))
+        {
+            if (_debug && type->valueint == 0)
+                Console.printf("[FNG_DEBUG] Pin %s not restored: set its Pin Type in the dashboard (Digital Output or Analog Output)\n", key.c_str());
+            else if (_debug)
+                Console.printf("[FNG_DEBUG] Pin %s not restored: it is not an output, or a newer command already arrived\n", key.c_str());
+            continue;
+        }
+        if (_debug) Console.printf("[FNG_DEBUG] Pin %s restored to %s from the dashboard\n", key.c_str(), value.c_str());
+        // INIT is not a live command. Avoid global action callbacks and
+        // command echo. Registered readers sample after all init handlers.
+        EntityCommand cmd(key, value);
+        handler->second(cmd);
+    }
+#else
+    (void)payload;
+    (void)receivedSession;
+#endif
+}
+
+void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length, uint32_t receivedSession)
+{
+    FngText payloadStr;
 
     if (!_e2eeEnabled || _e2eeKeyLen == 0)
     {
         payloadStr.reserve(length);
-        for (size_t i = 0; i < length; i++)
-        {
-            payloadStr += (char)payload[i];
-        }
+        fng_append(payloadStr, reinterpret_cast<const char *>(payload), length);
     }
     else
     {
         // Match the server transport bound without putting a large QR buffer on
         // the callback stack. decryptE2EE also receives the actual capacity.
-        const String gatewayRoutes = String("/d/") + _deviceId + "/gw/routes";
-        const unsigned int limit = _gatewayEnabled && strcmp(path, gatewayRoutes.c_str()) == 0 ? 65536U : 4096U;
-        if (length < 28 || length > limit)
+        char gatewayRoutes[128];
+        snprintf(gatewayRoutes, sizeof(gatewayRoutes), "/d/%s/gw/routes", _deviceId);
+        const unsigned int limit = _gatewayEnabled && strcmp(path, gatewayRoutes) == 0
+                                       ? FNG_GATEWAY_ROUTES_PAYLOAD_MAX
+                                       : FNG_MQTT_PAYLOAD_MAX;
+        if (length < FNG_E2EE_OVERHEAD || length > limit)
             return;
-        const size_t plainCapacity = length - 28;
+        const size_t plainCapacity = length - FNG_E2EE_OVERHEAD;
         std::unique_ptr<uint8_t[]> plainBuf(new (std::nothrow) uint8_t[plainCapacity ? plainCapacity : 1]);
         if (!plainBuf)
             return;
@@ -2330,20 +2676,17 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
         if (decryptE2EE(payload, length, _e2eeKeyBytes, _e2eeKeyLen, plainBuf.get(), plainCapacity, &plainLen))
         {
             payloadStr.reserve(plainLen);
-            for (size_t i = 0; i < plainLen; i++)
-            {
-                payloadStr += (char)plainBuf[i];
-            }
+            fng_append(payloadStr, reinterpret_cast<const char *>(plainBuf.get()), plainLen);
         }
         else
         {
-            Console.println("E2EE: decryption failed — verify DECRYPTOR key in keys.h matches the server key");
+            Console.println("E2EE: decryption failed — device key does not match the server key");
             return;
         }
     }
-    String pathStr = String(path);
+    FngText pathStr = FngText(path);
     if (_gatewayHandle(pathStr, payloadStr)) return;
-    String stateType = "";
+    FngText stateType = "";
 
     int lastSlash = fng_lastIndexOf(pathStr, '/');
     if (lastSlash >= 0)
@@ -2505,9 +2848,12 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
     if (stateType == "init")
     {
         Inits i(payloadStr);
+        if (_debug && !i.isValid()) Console.println("[FNG_DEBUG] Dashboard state ignored: the server sent unreadable data");
         if (i.isValid())
         {
             _deviceInitReceived = true;
+            if (_debug) Console.println("[FNG_DEBUG] Dashboard state received");
+            _entityReaders.initialized(receivedSession);
             _applyAudioStreamUrl(i.audioStreamUrl());
             setMerchantStatus(i.merchantStatus());
             if (i.isOnActiveService() && i.activeOrderId().length() > 0)
@@ -2516,7 +2862,8 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
             }
             // Remember what the server announced before the sketch applies it: that
             // is the reconnect baseline `entity()` and reportAllEntities() use.
-            collectInitEntityValues(i.entities(), _localEntityValues);
+            collectInitEntityValues(i.entities(), _localEntityValues, _locallyDirtyEntities);
+            _applyConnectOutputs(payloadStr, receivedSession);
             if (_initCallback)
             {
                 _initCallback(i);
@@ -2534,13 +2881,14 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
     // Auto-reply: echo back ping payload as pong
     if (stateType == "pi")
     {
-        String pongPath = "/d/" + String(_deviceId) + "/" + PATH_PONG;
-        _mqttPublish(pongPath.c_str(), reinterpret_cast<const uint8_t *>(payloadStr.c_str()), payloadStr.length(), false);
+        char pongPath[FNG_TOPIC_MAX];
+        if (fng_topic(pongPath, sizeof(pongPath), "d", _deviceId, FNG_PATH_PONG))
+            _mqttPublish(pongPath, reinterpret_cast<const uint8_t *>(payloadStr.c_str()), payloadStr.length(), false);
     }
 
     if (fng_indexOf(pathStr, "/ot/trg") >= 0)
     {
-        if (!firmngin_ota_can_start(_otaAsyncState))
+        if (!fng_ota_can_start(_otaAsyncState))
         {
             _Debug("OTA trigger ignored, download already in progress");
             return;
@@ -2548,7 +2896,7 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
 
         char firmwareID[48] = {0};
         char firmwareSHA256[65] = {0};
-        firmngin_json::Parser trigger(payloadStr.c_str(), payloadStr.length());
+        fng_json::Parser trigger(payloadStr.c_str(), payloadStr.length());
         const size_t firmwareIDLength = trigger.getString("firmware_id", firmwareID, sizeof(firmwareID));
         const size_t firmwareSHALength = trigger.getString("sha256", firmwareSHA256, sizeof(firmwareSHA256));
         bool validFirmwareID = firmwareIDLength == 36;
@@ -2574,8 +2922,8 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
         }
 
         _Debug("OTA signal received, performing OTA update...", true);
-        _otaFirmwareID = String(firmwareID);
-        _otaFirmwareSHA256 = String(firmwareSHA256);
+        _otaFirmwareID = FngText(firmwareID);
+        _otaFirmwareSHA256 = FngText(firmwareSHA256);
         publishOTAStatus("triggered", "Remote OTA triggered by dashboard");
         performOTA();
     }
@@ -2583,12 +2931,14 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
     if (fng_indexOf(pathStr, "/rs/") >= 0)
     {
         int rsIndex = fng_indexOf(pathStr, "/rs/");
-        String entityKey = fng_substring(pathStr, rsIndex + 4); // after "/rs/"
+        FngText entityKey = fng_substring(pathStr, rsIndex + 4); // after "/rs/"
         EntityCommand cmd(entityKey, payloadStr);
-        if (_entityCallbacks.count(entityKey) > 0 || _localEntityValues.count(entityKey) > 0)
-        {
-            _localEntityValues[entityKey] = payloadStr;
-        }
+        if (!_entityCallbacks.count(entityKey) && _entityGlobalCallbacks.empty())
+            return;
+        const uint32_t session = receivedSession;
+        if (!_mqttIsConnected() || session != _mqttSession.load()) return;
+        _connectSync.command(session, entityKey);
+        _applyingEntityKey = entityKey;
 
         for (const auto &callback : _entityGlobalCallbacks)
         {
@@ -2598,33 +2948,43 @@ void Firmngin::mqttCallback(char *path, uint8_t *payload, unsigned int length)
             }
         }
 
-        // Check per-key callback first, fallback to global ENTITIES callback
+        // Global handlers have already run.
         if (_entityCallbacks.count(entityKey) > 0)
         {
             _entityCallbacks[entityKey](cmd);
         }
-        else if (_entityCallback)
-        {
-            _entityCallback(cmd);
-        }
 
-        // Command echo (disable with setReportEntityCommands(false)): the handlers
-        // have run, so the value they applied is the entity's state. Reporting it
-        // is the only thing that clears the dashboard's pending state; silence
-        // keeps it "Awaiting device".
-        if (_reportEntityCommands)
+        // Never overwrite an explicit readback or replay a callback across sessions.
+        const bool needsReport = _applyingEntityKey == entityKey;
+        _applyingEntityKey = "";
+        if (!needsReport || !_mqttIsConnected() || session != _mqttSession.load())
+            return;
+        if (!_reportEntityCommands)
         {
-            pushEntity(entityKey.c_str(), payloadStr);
+            // Preserve legacy local state for sketches with no readback.
+            if (!_entityReaders.has(entityKey) &&
+                (_entityCallbacks.count(entityKey) || _localEntityValues.count(entityKey)))
+                markLocalEntityValue(entityKey, payloadStr);
+            return;
         }
+        FngText applied;
+        if (_entityReaders.afterCommand(entityKey, payloadStr, applied) &&
+            _mqttIsConnected() && session == _mqttSession.load())
+            _sendEntityValue(entityKey.c_str(), applied.c_str(), false);
     }
 }
 
-bool Firmngin::_gatewayPublish(const char *suffix, const String &payload)
+bool Firmngin::_gatewayPublish(const char *suffix, const FngText &payload)
 {
 #if defined(ESP_PLATFORM)
-    if (!_gatewayEnabled || !_mqttUp || !_mqtt || _mqttHelloPending || !suffix || payload.length() == 0 || payload.length() + 28 > FIRMNGIN_E2EE_BUFFER_SIZE) return false;
-    String path = String("/d/") + _deviceId + "/gw/" + suffix;
-    String wire = payload;
+    if (!_gatewayEnabled || !_mqttUp || !_mqtt || _mqttHelloPending || !suffix || payload.length() == 0) return false;
+    char gatewaySuffix[32];
+    char path[FNG_TOPIC_MAX];
+    const int suffixLength = snprintf(gatewaySuffix, sizeof(gatewaySuffix), "gw/%s", suffix);
+    if (suffixLength < 0 || static_cast<size_t>(suffixLength) >= sizeof(gatewaySuffix) ||
+        !fng_topic(path, sizeof(path), "d", _deviceId, gatewaySuffix))
+        return false;
+    FngText wire = payload;
     if (strcmp(suffix, "routes/request") == 0) {
         time_t now = time(nullptr);
         if (now < 1700000000) return false;
@@ -2633,16 +2993,41 @@ bool Firmngin::_gatewayPublish(const char *suffix, const String &payload)
         char observed[32];
         strftime(observed, sizeof(observed), "%Y-%m-%dT%H:%M:%SZ", &stamp);
         char request[192];
-        snprintf(request, sizeof(request), "{\"v\":1,\"message_id\":\"%08lx-%08lx-%08lx\",\"observed_at\":\"%s\"}", static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(++_gatewaySequence), observed);
+        char id[32];
+        snprintf(id, sizeof(id), "%08lx-%08lx-%08lx", static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(++_gatewaySequence));
+        _gatewayRouteRequest = id;
+        snprintf(request, sizeof(request), "{\"v\":1,\"message_id\":\"%s\",\"observed_at\":\"%s\"}", id, observed);
         wire = request;
+        if (_radioPairing) {
+            // IDs are restricted to the dashboard's ASCII identifier alphabet.
+            request[strlen(request) - 1] = 0;
+            wire = request;
+            wire += ",\"pairing_v\":1,\"discovered_ids\":[";
+            bool first = true;
+            for (const auto &child : _nearbyChildren) {
+                if (!first) wire += ",";
+                wire += "\"";
+                wire += child;
+                wire += "\"";
+                first = false;
+            }
+            wire += "]";
+            if (_gatewaySynced) _radioBinding.append(wire, _gatewaySession, fng_now_ms());
+            wire += "}";
+            _nearbyChildren.clear();
+        }
     }
-    if (wire.length() + 28 > FIRMNGIN_E2EE_BUFFER_SIZE) return false;
-    if (!_e2eeEnabled || _e2eeKeyLen == 0) return false;
-    uint8_t encrypted[FIRMNGIN_E2EE_BUFFER_SIZE];
+    if (wire.length() > FNG_MQTT_PAYLOAD_MAX) return false;
+    // Current gateways exchange JSON over authenticated TLS. Never downgrade
+    // an explicitly configured (including malformed) payload key.
+    if (!_e2eeEnabled && _runtimeDecryptor.length() == 0 && !_mqttNoTls && !_insecure)
+        return esp_mqtt_client_publish(_mqtt, path, wire.c_str(), static_cast<int>(wire.length()), fng_gateway::qos, fng_gateway::retain) >= 0;
+    if (!_e2eeEnabled || _e2eeKeyLen == 0 || wire.length() + FNG_E2EE_OVERHEAD > FNG_E2EE_BUFFER_SIZE) return false;
+    uint8_t encrypted[FNG_E2EE_BUFFER_SIZE];
     size_t length = 0;
     if (!encryptE2EE(reinterpret_cast<const uint8_t *>(wire.c_str()), wire.length(), _e2eeKeyBytes, _e2eeKeyLen, encrypted, &length)) return false;
-    // QoS 0, non-retained, direct send: bypass persistent queue and MQTT outbox.
-    return esp_mqtt_client_publish(_mqtt, path.c_str(), reinterpret_cast<const char *>(encrypted), static_cast<int>(length), 0, 0) >= 0;
+    // ESP-MQTT may retry the same envelope. Preserve its message ID.
+    return esp_mqtt_client_publish(_mqtt, path, reinterpret_cast<const char *>(encrypted), static_cast<int>(length), fng_gateway::qos, fng_gateway::retain) >= 0;
 #else
     (void)suffix; (void)payload; return false;
 #endif
@@ -2671,10 +3056,10 @@ bool Firmngin::_publishPayload(const char *path, const char *payload, bool retai
     }
 
     size_t payloadLen = strlen(payload);
-    if (payloadLen + 28 > FIRMNGIN_E2EE_BUFFER_SIZE)
+    if (payloadLen + FNG_E2EE_OVERHEAD > FNG_E2EE_BUFFER_SIZE)
         return false;
 
-    uint8_t encrypted[FIRMNGIN_E2EE_BUFFER_SIZE];
+    uint8_t encrypted[FNG_E2EE_BUFFER_SIZE];
     size_t encryptedLen = 0;
     if (!encryptE2EE((const uint8_t *)payload, payloadLen, _e2eeKeyBytes, _e2eeKeyLen, encrypted, &encryptedLen))
         return false;
@@ -2706,8 +3091,8 @@ bool Firmngin::setHealthTelemetry(bool enabled, uint32_t intervalMs)
         _Debug("device health: interval out of range, setting unchanged");
         return false;
     }
-    _Debug(String("device health: ") + (enabled ? "on" : "off") +
-           ", every " + String(static_cast<unsigned long>(_health.config().intervalMs)) + " ms");
+    _Debug(FngText("device health: ") + (enabled ? "on" : "off") +
+           ", every " + FngText(static_cast<unsigned long>(_health.config().intervalMs)) + " ms");
     return true;
 }
 
@@ -2716,126 +3101,44 @@ void Firmngin::setHealthStorageSource(FirmnginHealthStorageSource source)
     _healthStorage = std::move(source);
 }
 
-bool Firmngin::pushEntity(const char *key, const char *value)
+// Local entity knowledge only moves forward: every rs command and pushEntity
+// marks the key dirty so a later-arriving init snapshot (a server baseline
+// generated before the change, delivered on a different topic with no MQTT
+// ordering guarantee) cannot regress it and republish a pre-command value.
+void Firmngin::markLocalEntityValue(const FngText &key, const FngText &value)
+{
+    _localEntityValues[key] = value;
+    _locallyDirtyEntities.insert(key);
+}
+
+bool Firmngin::pushEntity(const FngKey &key, const FngValue &value)
+{
+    if (key.isNull() || value.isNull())
+        return false;
+    if (_applyingEntityKey == key.c_str())
+        _applyingEntityKey = "";
+    return _sendEntityValue(key.c_str(), value.c_str(), true);
+}
+
+bool Firmngin::pushEntity(const FngKey &key, double value, int decimals)
+{
+    return pushEntity(key, FngValue(value, decimals));
+}
+
+bool Firmngin::_sendEntityValue(const char *key, const char *value, bool queueable)
 {
     if (_topicUpdateEntity.length() == 0)
         return false;
 
-    _localEntityValues[String(key)] = String(value);
+    markLocalEntityValue(FngText(key), FngText(value));
 
     char buf[256];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
-    b.add("k", key);
-    b.add("v", value);
-    b.add("t", getTimestampMillis());
+    if (!b.add("k", key) || !b.add("v", value) || !b.add("t", getTimestampMillis()))
+        return false;
 
-    return publishPayload(_topicUpdateEntity.c_str(), b.build());
-}
-
-bool Firmngin::pushEntity(const char *key, const String &value)
-{
-    return pushEntity(key, value.c_str());
-}
-
-bool Firmngin::pushEntity(const char *key, int value)
-{
-    String s = String(value);
-    return pushEntity(key, s.c_str());
-}
-
-bool Firmngin::pushEntity(const char *key, unsigned long value)
-{
-    String s = String(value);
-    return pushEntity(key, s.c_str());
-}
-
-bool Firmngin::pushEntity(const char *key, float value)
-{
-    String s = String(value);
-    return pushEntity(key, s.c_str());
-}
-
-bool Firmngin::pushEntity(const char *key, double value)
-{
-    String s = String(value);
-    return pushEntity(key, s.c_str());
-}
-
-bool Firmngin::pushEntity(const char *key, float value, int decimals)
-{
-    if (decimals < 0)
-        decimals = 0;
-    if (decimals > 6)
-        decimals = 6;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%.*f", decimals, value);
-    return pushEntity(key, buf);
-}
-
-bool Firmngin::pushEntity(const char *key, double value, int decimals)
-{
-    if (decimals < 0)
-        decimals = 0;
-    if (decimals > 6)
-        decimals = 6;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%.*f", decimals, value);
-    return pushEntity(key, buf);
-}
-
-bool Firmngin::pushEntity(const char *key, bool value)
-{
-    return pushEntity(key, value ? "1" : "0");
-}
-
-bool Firmngin::pushEntity(const Entity &entity, const char *value)
-{
-    return pushEntity(entity.key().c_str(), value);
-}
-
-bool Firmngin::pushEntity(const Entity &entity, const String &value)
-{
-    return pushEntity(entity.key().c_str(), value);
-}
-
-bool Firmngin::pushEntity(const Entity &entity, int value)
-{
-    String s = String(value);
-    return pushEntity(entity.key().c_str(), s.c_str());
-}
-
-bool Firmngin::pushEntity(const Entity &entity, unsigned long value)
-{
-    String s = String(value);
-    return pushEntity(entity.key().c_str(), s.c_str());
-}
-
-bool Firmngin::pushEntity(const Entity &entity, float value)
-{
-    String s = String(value);
-    return pushEntity(entity.key().c_str(), s.c_str());
-}
-
-bool Firmngin::pushEntity(const Entity &entity, double value)
-{
-    String s = String(value);
-    return pushEntity(entity.key().c_str(), s.c_str());
-}
-
-bool Firmngin::pushEntity(const Entity &entity, float value, int decimals)
-{
-    return pushEntity(entity.key().c_str(), value, decimals);
-}
-
-bool Firmngin::pushEntity(const Entity &entity, double value, int decimals)
-{
-    return pushEntity(entity.key().c_str(), value, decimals);
-}
-
-bool Firmngin::pushEntity(const Entity &entity, bool value)
-{
-    return pushEntity(entity.key().c_str(), value ? "1" : "0");
+    return _publishPayload(_topicUpdateEntity.c_str(), b.build(), false, queueable);
 }
 
 bool Firmngin::updateEntities(const char *jsonPayload)
@@ -2844,8 +3147,8 @@ bool Firmngin::updateEntities(const char *jsonPayload)
         return false;
 
     // Wrap array payload with timestamp: {"t":<ms>,"items":[...]}
-    char buf[FIRMNGIN_BATCH_BUFFER_SIZE + 32];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    char buf[FNG_BATCH_BUFFER_SIZE + 32];
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
     if (!b.add("t", getTimestampMillis()) || !b.addRaw("items", jsonPayload))
         return false;
@@ -2860,8 +3163,8 @@ bool Firmngin::reportAllEntities()
     // After a reboot the server and the apps still hold the pre-crash value, and
     // init only tells the device what it believes. Reporting everything this
     // sketch actually applied is what makes the two agree again.
-    char buffer[FIRMNGIN_BATCH_BUFFER_SIZE];
-    firmngin_json::ArrayBuilder b(buffer, sizeof(buffer));
+    char buffer[FNG_BATCH_BUFFER_SIZE];
+    fng_json::ArrayBuilder b(buffer, sizeof(buffer));
     b.reset();
     for (const auto &entry : _localEntityValues)
     {
@@ -2873,7 +3176,7 @@ bool Firmngin::reportAllEntities()
 
 EntityValue Firmngin::entity(const char *key)
 {
-    String entityKey(key);
+    FngText entityKey(key);
     if (_localEntityValues.count(entityKey) == 0)
         return EntityValue();
     return EntityValue(_localEntityValues[entityKey]);
@@ -2898,14 +3201,15 @@ bool Firmngin::endSession()
     snprintf(mid, sizeof(mid), "%lu", now);
 
     char buf[160];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
     b.add("oid", _currentOrderId.c_str());
     b.add("src", "dev");
     b.add("mid", mid);
     b.add("t", getTimestampMillis());
 
-    bool sent = publishPayload(getPathSessionEnd(_deviceId).c_str(), b.build());
+    char topic[FNG_TOPIC_MAX];
+    const bool sent = fng_topic(topic, sizeof(topic), "d", _deviceId, "a/ses-n") && publishPayload(topic, b.build());
     if (sent)
     {
         _sessionEndRequested = true;
@@ -2915,7 +3219,7 @@ bool Firmngin::endSession()
 
 // Returns nullptr once the request is sent, otherwise the reason it was not:
 // a short literal the sketch can print as-is.
-const char *Firmngin::setAmountTerminalQR(const String &amount)
+const char *Firmngin::setAmountTerminalQR(const FngText &amount)
 {
     if (amount.length() == 0)
         return "amount is empty";
@@ -2925,29 +3229,30 @@ const char *Firmngin::setAmountTerminalQR(const String &amount)
             return "digits only";
     }
     _terminalRequestSeq++;
-    String requestId = String("dev-") + String(getTimestampMillis()) + "-" + String(_terminalRequestSeq);
+    FngText requestId = FngText("dev-") + FngText(getTimestampMillis()) + "-" + FngText(_terminalRequestSeq);
     char buf[384];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
     if (!b.add("rid", requestId.c_str()) || !b.add("amt", amount.c_str()) || b.full())
         return "amount too long";
-    String topic = String("/d/") + _deviceId + "/qr";
-    return publishPayload(topic.c_str(), b.build()) ? nullptr : "Failed to sent message";
+    char topic[FNG_TOPIC_MAX];
+    return fng_topic(topic, sizeof(topic), "d", _deviceId, "qr") && publishPayload(topic, b.build()) ? nullptr : "Failed to sent message";
 }
 
 bool Firmngin::cancelTerminalQR()
 {
-    String topic = String("/d/") + _deviceId + "/a/qr-cancel";
-    return publishPayload(topic.c_str(), "");
+    char topic[FNG_TOPIC_MAX];
+    return fng_topic(topic, sizeof(topic), "d", _deviceId, "a/qr-cancel") && publishPayload(topic, "");
 }
 
 bool Firmngin::requestInit()
 {
     char buf[64];
-    firmngin_json::Builder b(buf, sizeof(buf));
+    fng_json::Builder b(buf, sizeof(buf));
     b.reset();
     b.add("t", getTimestampMillis());
-    return publishPayload(getPathRequestInit(_deviceId).c_str(), b.build());
+    char topic[FNG_TOPIC_MAX];
+    return fng_topic(topic, sizeof(topic), "d", _deviceId, "a/init") && publishPayload(topic, b.build());
 }
 
 void Firmngin::runActiveSessionHandlers()
@@ -2967,7 +3272,7 @@ void Firmngin::runActiveSessionHandlers()
     }
 }
 
-void Firmngin::setMerchantStatus(const String &status)
+void Firmngin::setMerchantStatus(const FngText &status)
 {
     _merchantStatus = status;
     if (status != "on_active_service")
@@ -2976,7 +3281,7 @@ void Firmngin::setMerchantStatus(const String &status)
     }
 }
 
-void Firmngin::setCurrentOrder(const String &orderId)
+void Firmngin::setCurrentOrder(const FngText &orderId)
 {
     if (orderId.length() == 0)
         return;
@@ -3060,7 +3365,7 @@ bool Firmngin::syncFirmwareInfo()
         return true;
     }
 
-    String value = "{\"v\":\"" + _firmwareVersion + "\",\"b\":\"" + _firmwareTargetBoard + "\",\"m\":\"" + _firmwareTargetModel + "\"}";
+    FngText value = "{\"v\":\"" + _firmwareVersion + "\",\"b\":\"" + _firmwareTargetBoard + "\",\"m\":\"" + _firmwareTargetModel + "\"}";
 
     bool ok = pushEntity("versioning_firmware", value.c_str());
 
@@ -3108,7 +3413,7 @@ void Firmngin::_audioWsEventHandler(void *handlerArgs, esp_event_base_t, int32_t
             if (data->payload_offset != 0)
                 break;
             char entityKey[AUDIO_DETAIL_MAX];
-            FirmnginAudioEvent event = firmngin_audio_control_event(
+            FirmnginAudioEvent event = fng_audio_control_event(
                 data->data_ptr, static_cast<size_t>(data->data_len), entityKey, sizeof(entityKey));
             if (event == AUDIO_NONE)
                 break;
@@ -3362,10 +3667,10 @@ void Firmngin::_processAudio()
         if (finalFrame)
         {
             uint32_t fadePos = 0;
-            firmngin_audio_fade_out_s16le(mono, sizeof(mono), &fadePos,
+            fng_audio_fade_out_s16le(mono, sizeof(mono), &fadePos,
                                           AUDIO_SAMPLES_PER_FRAME);
         }
-        if (firmngin_audio_mono_s16le_to_stereo(mono, sizeof(mono), stereo, sizeof(stereo)) !=
+        if (fng_audio_mono_s16le_to_stereo(mono, sizeof(mono), stereo, sizeof(stereo)) !=
             sizeof(stereo))
         {
             xStreamBufferReset(_audioRx);
@@ -3384,7 +3689,7 @@ void Firmngin::_processAudio()
         _audioEndPending = false;
         static uint8_t silence[AUDIO_PLAYBACK_FRAME_BYTES];
         memset(silence, 0, sizeof(silence));
-        for (uint8_t i = 0; i < FIRMNGIN_AUDIO_TAIL_SILENCE_FRAMES; i++)
+        for (uint8_t i = 0; i < FNG_AUDIO_TAIL_SILENCE_FRAMES; i++)
             (void)_audioChunkCallback(silence, sizeof(silence));
         if (_audioEventCallback)
             _audioEventCallback(AUDIO_END,
@@ -3423,15 +3728,15 @@ bool Firmngin::uploadImage(const char *entityKey, uint8_t *data, size_t len, con
     }
 
 #if defined(ESP_PLATFORM)
-    String url = _apiBaseUrl + "/device-camera/upload";
+    FngText url = _apiBaseUrl + "/device-camera/upload";
 
     unsigned long ts = time(nullptr);
-    String path = "/device-camera/upload";
-    String message = String(_deviceId) + "." + String(ts) + ".POST." + path;
-    String signature = firmngin_hmac_sha256_hex(_deviceKey, message.c_str());
+    FngText path = "/device-camera/upload";
+    FngText message = FngText(_deviceId) + "." + FngText(ts) + ".POST." + path;
+    FngText signature = fng_hmac_sha256_hex(_deviceKey, message.c_str());
     const char *activeServiceCA = _activeServiceCACert();
 
-    const char *securityError = firmngin_http_security_error(
+    const char *securityError = fng_http_security_error(
         _insecure, activeServiceCA != nullptr, fng_http_insecure_supported());
     if (securityError != nullptr)
     {
@@ -3451,18 +3756,18 @@ bool Firmngin::uploadImage(const char *entityKey, uint8_t *data, size_t len, con
 
     // Multipart form: a fixed boundary is safe here because entity-key values and
     // JPEG bytes never contain it.
-    String boundary = "----FirmnginBoundary" + String(fng_now_ms());
+    FngText boundary = "----FirmnginBoundary" + FngText(fng_now_ms());
     char contentTypeHeaderBuf[96];
     snprintf(contentTypeHeaderBuf, sizeof(contentTypeHeaderBuf), "multipart/form-data; boundary=%s", boundary.c_str());
 
-    String part1 = "";
+    FngText part1 = "";
     part1 += "--" + boundary + "\r\n";
     part1 += "Content-Disposition: form-data; name=\"entity_key\"\r\n\r\n";
-    part1 += String(entityKey) + "\r\n";
+    part1 += FngText(entityKey) + "\r\n";
     part1 += "--" + boundary + "\r\n";
     part1 += "Content-Disposition: form-data; name=\"image\"; filename=\"capture.jpg\"\r\n";
-    part1 += "Content-Type: " + String(contentType) + "\r\n\r\n";
-    String part3 = "\r\n--" + boundary + "--\r\n";
+    part1 += "Content-Type: " + FngText(contentType) + "\r\n\r\n";
+    FngText part3 = "\r\n--" + boundary + "--\r\n";
 
     size_t totalLen = part1.length() + len + part3.length();
 
@@ -3497,11 +3802,11 @@ bool Firmngin::uploadImage(const char *entityKey, uint8_t *data, size_t len, con
         }
     }
 
-    String response;
+    FngText response;
     FirmnginHttpBodyResult bodyResult = FirmnginHttpBodyResult::Incomplete;
     if (sentOk)
     {
-        bodyResult = firmngin_read_http_body(
+        bodyResult = fng_read_http_body(
             [client](char *data, size_t capacity) {
                 return esp_http_client_read(client, data, static_cast<int>(capacity));
             },
@@ -3668,31 +3973,31 @@ bool LocationUpdate::_dispatch()
 
     char valueBuf[24];
     snprintf(valueBuf, sizeof(valueBuf), "%.6f", _lat);
-    if (!_builder.add(FIRMNGIN_ENTITY_KEY_LAT, valueBuf))
+    if (!_builder.add(FNG_ENTITY_KEY_LAT, valueBuf))
         return false;
 
     snprintf(valueBuf, sizeof(valueBuf), "%.6f", _lon);
-    if (!_builder.add(FIRMNGIN_ENTITY_KEY_LON, valueBuf))
+    if (!_builder.add(FNG_ENTITY_KEY_LON, valueBuf))
         return false;
 
     if (_hasAccuracy)
     {
         snprintf(valueBuf, sizeof(valueBuf), "%.2f", _accuracy);
-        if (!_builder.add(FIRMNGIN_ENTITY_KEY_ACCURACY, valueBuf))
+        if (!_builder.add(FNG_ENTITY_KEY_ACCURACY, valueBuf))
             return false;
     }
 
     if (_hasAlt)
     {
         snprintf(valueBuf, sizeof(valueBuf), "%.2f", _alt);
-        if (!_builder.add(FIRMNGIN_ENTITY_KEY_ALT, valueBuf))
+        if (!_builder.add(FNG_ENTITY_KEY_ALT, valueBuf))
             return false;
     }
 
     if (_hasSpeed)
     {
         snprintf(valueBuf, sizeof(valueBuf), "%.2f", _speed);
-        if (!_builder.add(FIRMNGIN_ENTITY_KEY_SPEED, valueBuf))
+        if (!_builder.add(FNG_ENTITY_KEY_SPEED, valueBuf))
             return false;
     }
 

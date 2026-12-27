@@ -1,5 +1,5 @@
-#ifndef FIRMNGIN_IDENTITY_META_H
-#define FIRMNGIN_IDENTITY_META_H
+#ifndef FNG_IDENTITY_META_H
+#define FNG_IDENTITY_META_H
 
 // Pure provisioning-meta parsing/validation shared by the ESP build and the
 // native (host) unit tests. The meta.txt format is "key=value" lines.
@@ -7,18 +7,18 @@
 #include "fng_compat.h"
 #include "firmngin_identity.h"
 
-inline String trimLine(const String &line)
+inline FngText trimLine(const FngText &line)
 {
     return fng_trim(line);
 }
 
-inline bool isCertificatePEM(const String &content)
+inline bool isCertificatePEM(const FngText &content)
 {
     return fng_indexOf(content, "-----BEGIN CERTIFICATE-----") >= 0 &&
            fng_indexOf(content, "-----END CERTIFICATE-----") >= 0;
 }
 
-inline bool isPrivateKeyPEM(const String &content)
+inline bool isPrivateKeyPEM(const FngText &content)
 {
     return (fng_indexOf(content, "-----BEGIN PRIVATE KEY-----") >= 0 &&
             fng_indexOf(content, "-----END PRIVATE KEY-----") >= 0) ||
@@ -28,7 +28,7 @@ inline bool isPrivateKeyPEM(const String &content)
             fng_indexOf(content, "-----END EC PRIVATE KEY-----") >= 0);
 }
 
-inline bool isHexValue(const String &value, size_t requiredLength)
+inline bool isHexValue(const FngText &value, size_t requiredLength)
 {
     if (value.length() != requiredLength)
         return false;
@@ -43,7 +43,7 @@ inline bool isHexValue(const String &value, size_t requiredLength)
     return true;
 }
 
-inline bool splitMetaLine(const String &line, String &key, String &value)
+inline bool splitMetaLine(const FngText &line, FngText &key, FngText &value)
 {
     int idx = fng_indexOf(line, '=');
     if (idx <= 0)
@@ -53,13 +53,13 @@ inline bool splitMetaLine(const String &line, String &key, String &value)
     return key.length() > 0;
 }
 
-inline bool isValidHttpsBaseUrl(const String &value)
+inline bool isValidHttpsBaseUrl(const FngText &value)
 {
     if (!fng_startsWith(value, "https://") || value.length() <= 8 || fng_endsWith(value, "/"))
         return false;
 
     int authorityEnd = fng_indexOf(value, '/', 8);
-    String authority = authorityEnd >= 0 ? fng_substring(value, 8, authorityEnd) : fng_substring(value, 8);
+    FngText authority = authorityEnd >= 0 ? fng_substring(value, 8, authorityEnd) : fng_substring(value, 8);
     if (authority.length() == 0 || fng_indexOf(authority, '@') >= 0)
         return false;
 
@@ -72,7 +72,7 @@ inline bool isValidHttpsBaseUrl(const String &value)
     return true;
 }
 
-inline bool isValidStreamEndpoint(const String &value)
+inline bool isValidStreamEndpoint(const FngText &value)
 {
     // Validation only: recognize both secure and plain schemes supplied by provisioning.
     const bool secure = fng_isSecureWsScheme(value) || fng_startsWith(value, "https://");
@@ -93,13 +93,13 @@ inline bool isValidStreamEndpoint(const String &value)
     }
 
     const int pathStart = fng_indexOf(value, "/", static_cast<int>(authorityStart));
-    const String authority = pathStart >= 0
+    const FngText authority = pathStart >= 0
                                  ? fng_substring(value, static_cast<int>(authorityStart), pathStart)
                                  : fng_substring(value, static_cast<int>(authorityStart));
     return authority.length() > 0 && fng_indexOf(authority, '@') < 0;
 }
 
-inline bool findMetaValue(const String &meta, const char *wantedKey, String &out)
+inline bool findMetaValue(const FngText &meta, const char *wantedKey, FngText &out)
 {
     int start = 0;
     while (start < static_cast<int>(meta.length()))
@@ -108,9 +108,9 @@ inline bool findMetaValue(const String &meta, const char *wantedKey, String &out
         if (end < 0)
             end = static_cast<int>(meta.length());
 
-        String line = trimLine(fng_substring(meta, start, end));
-        String key;
-        String value;
+        FngText line = trimLine(fng_substring(meta, start, end));
+        FngText key;
+        FngText value;
         if (splitMetaLine(line, key, value) && key == wantedKey)
         {
             out = value;
@@ -122,7 +122,7 @@ inline bool findMetaValue(const String &meta, const char *wantedKey, String &out
     return false;
 }
 
-inline bool parseMeta(const String &meta, FirmnginIdentityRecord &out)
+inline bool parseMeta(const FngText &meta, FirmnginIdentityRecord &out)
 {
     bool invalidServiceEndpoint = false;
     int start = 0;
@@ -132,9 +132,9 @@ inline bool parseMeta(const String &meta, FirmnginIdentityRecord &out)
         if (end < 0)
             end = static_cast<int>(meta.length());
 
-        String line = trimLine(fng_substring(meta, start, end));
-        String key;
-        String value;
+        FngText line = trimLine(fng_substring(meta, start, end));
+        FngText key;
+        FngText value;
         if (splitMetaLine(line, key, value))
         {
             if (key == "device_id")
@@ -183,14 +183,18 @@ inline bool parseMeta(const String &meta, FirmnginIdentityRecord &out)
     return !invalidServiceEndpoint;
 }
 
-inline bool validateIdentityRecord(const FirmnginIdentityRecord &record, bool requireDecryptor = true)
+inline bool validateIdentityRecord(const FirmnginIdentityRecord &record, bool requireDecryptor = false)
 {
     if (record.deviceId.length() == 0 || record.deviceKey.length() == 0)
         return false;
-    if ((requireDecryptor || record.decryptor.length() > 0) &&
+    // decryptor is optional now (backend no longer issues it); a present value
+    // must still be a 16- or 32-byte hex key.
+    if (record.decryptor.length() > 0 &&
         !isHexValue(record.decryptor, 32) && !isHexValue(record.decryptor, 64))
         return false;
-    if (record.tlsMode != "ca" && record.tlsMode != "fingerprint")
+    if (requireDecryptor && record.decryptor.length() == 0)
+        return false;
+    if (record.tlsMode != "ca")
         return false;
     if (!isValidHttpsBaseUrl(record.apiBaseUrl) || !isValidHttpsBaseUrl(record.otaBaseUrl))
         return false;
@@ -200,11 +204,56 @@ inline bool validateIdentityRecord(const FirmnginIdentityRecord &record, bool re
         return false;
     if (!isCertificatePEM(record.serviceCaCert))
         return false;
-    if (record.tlsMode == "ca" && !isCertificatePEM(record.caCert))
-        return false;
-    if (record.tlsMode == "fingerprint" && !isHexValue(record.fingerprintHex, 40))
-        return false;
-    return true;
+    return isCertificatePEM(record.caCert);
 }
 
-#endif // FIRMNGIN_IDENTITY_META_H
+// Identity recovery state machine. The active/.bak/.next file sets and the
+// commit.pending marker are classified from the filesystem, then recovery
+// decides what to do. Recovery is non-destructive: the active set is only
+// replaced from a complete, VALID source (.next or .bak) and is never deleted
+// when nothing validates.
+enum IdentitySetStatus
+{
+    ID_SET_NONE = 0,   // no identity files exist
+    ID_SET_PARTIAL,    // a required file is missing (meta/client/private/service CA)
+    ID_SET_INVALID,    // required files exist but the record does not validate
+    ID_SET_VALID       // loadRecord succeeds (ca may be absent, e.g. fingerprint)
+};
+
+enum IdentityRecoveryAction
+{
+    ID_RECOVER_NONE = 0,       // no commit.pending: nothing to do
+    ID_RECOVER_KEEP_ACTIVE,    // active valid: drop .bak/.next and the marker
+    ID_RECOVER_INSTALL_STAGED, // .next valid: install .next, then drop .bak and marker
+    ID_RECOVER_RESTORE_BACKUP, // .bak valid: restore .bak, then drop .next and marker
+    ID_RECOVER_LEAVE_UNTOUCHED // nothing validates: leave every file, load() fails
+};
+
+struct IdentityRecoveryState
+{
+    bool commitMarker = false;
+    IdentitySetStatus active = ID_SET_NONE;
+    IdentitySetStatus backup = ID_SET_NONE;
+    IdentitySetStatus staged = ID_SET_NONE;
+};
+
+inline IdentityRecoveryAction fng_identity_recovery_decide(const IdentityRecoveryState &state)
+{
+    if (!state.commitMarker)
+        return ID_RECOVER_NONE;
+    // A valid active set always wins: a leftover marker must never replace or
+    // delete an identity the running firmware can already use.
+    if (state.active == ID_SET_VALID)
+        return ID_RECOVER_KEEP_ACTIVE;
+    // Prefer a complete staged replacement (commit was after validation and
+    // before/inside the rename); fall back to the validated backup.
+    if (state.staged == ID_SET_VALID)
+        return ID_RECOVER_INSTALL_STAGED;
+    if (state.backup == ID_SET_VALID)
+        return ID_RECOVER_RESTORE_BACKUP;
+    // Nothing usable: leave all files and the marker untouched so load() fails
+    // and a later save()/provisioning can still overwrite the state safely.
+    return ID_RECOVER_LEAVE_UNTOUCHED;
+}
+
+#endif // FNG_IDENTITY_META_H

@@ -1,4 +1,4 @@
-version: 1.4.0
+version: 1.5.0
 
 ## ESP-IDF component manifest for Firmngin (pure IDF builds).
 ## Arduino builds do not read this file; they use vendored esp_websocket_client

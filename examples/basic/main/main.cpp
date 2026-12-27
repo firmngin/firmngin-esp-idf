@@ -23,7 +23,6 @@ extern "C" void app_main(void)
     FirmnginIdentityRecord identity;
     identity.deviceId = DEVICE_ID;
     identity.deviceKey = DEVICE_KEY;
-    identity.decryptor = DECRYPTOR;
     identity.tlsMode = "ca";
     identity.caCert = CA_CERT;
     identity.clientCert = CLIENT_CERT;
