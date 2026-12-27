@@ -8,6 +8,31 @@ on:
     branches: [main, master, dev]
 
 jobs:
+  version-bump-check:
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main')
+      || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Verify VERSION is bumped when the released version changed
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          version="$(tr -d '[:space:]' < VERSION)"
+          if git rev-parse "v$version" >/dev/null 2>&1; then
+            changed="$(git rev-list --count "v$version"..HEAD)"
+            if [ "$changed" -gt 0 ]; then
+              echo "::error::VERSION is still $version (tag v$version already exists) but HEAD has $changed commit(s) since that tag. Bump VERSION and run scripts/sync_version.py."
+              exit 1
+            fi
+          fi
+          echo "Version gate passed ($version)"
+
   version-check:
     runs-on: ubuntu-latest
     permissions:

@@ -41,13 +41,18 @@ void run_device(Firmngin &device, const char *ssid, const char *password)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    // Simulated digital output 2. No physical GPIO is driven.
+    static bool relayOn = false;
     ON_ENTITY(Entity("2"), [](EntityCommand &cmd) {
-        printf("entity cmd: key=%s value=%s\n", cmd.key().c_str(), cmd.value().c_str());
+        relayOn = cmd.value() == "1";
+        printf("Simulated relay 2 is %s\n", relayOn ? "ON" : "OFF");
     });
+    device.onEntityRead("2", []() { return relayOn; });
+    // Set true to apply the dashboard INIT on each MQTT connection.
+    device.setSyncOnConnect(false);
     while (!connected) vTaskDelay(pdMS_TO_TICKS(200));
     device.linkUp(true);
-    // Entity command echo is on by default (disable with setReportEntityCommands(false)).
-    device.begin();
+    device.begin(); // Readers are registered before the first connection.
     int counter = 0;
     while (true)
     {

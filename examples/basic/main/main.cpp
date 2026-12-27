@@ -23,7 +23,6 @@ extern "C" void app_main(void)
     FirmnginIdentityRecord identity;
     identity.deviceId = DEVICE_ID;
     identity.deviceKey = DEVICE_KEY;
-    identity.decryptor = DECRYPTOR;
     identity.tlsMode = "ca";
     identity.caCert = CA_CERT;
     identity.clientCert = CLIENT_CERT;
@@ -33,8 +32,8 @@ extern "C" void app_main(void)
 #else
     identity.serviceCaCert = CA_CERT; // Only suitable when the API shares the broker's CA.
 #endif
-    identity.brokerAddr = FIRMNGIN_BROKER_ADDR;
-    identity.brokerPort = FIRMNGIN_BROKER_PORT;
+    identity.brokerAddr = FIRMNGIN_SERVER_ADDR;
+    identity.brokerPort = FIRMNGIN_SERVER_PORT;
     identity.apiBaseUrl = FIRMNGIN_API_BASE_URL;
     identity.otaBaseUrl = FIRMNGIN_OTA_BASE_URL;
     if (!device.setIdentity(identity))

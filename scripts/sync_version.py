@@ -32,8 +32,8 @@ def sync_manifest(version: str) -> None:
 
 def sync_version_header(version: str) -> None:
     VERSION_HEADER.write_text(
-        "#ifndef FIRMNGIN_VERSION_H\n"
-        "#define FIRMNGIN_VERSION_H\n\n"
+        "#ifndef FNG_VERSION_H\n"
+        "#define FNG_VERSION_H\n\n"
         f'#define FIRMNGIN_VERSION "{version}"\n\n'
         "#endif\n",
         encoding="utf-8",

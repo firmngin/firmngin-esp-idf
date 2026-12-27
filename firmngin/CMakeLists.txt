@@ -22,6 +22,8 @@ idf_component_register(
         "${FNG_SRC_DIR}/firmngin.cpp"
         "${FNG_SRC_DIR}/firmngin_cloudlog.cpp"
         "${FNG_SRC_DIR}/firmngin_gateway.cpp"
+        "${FNG_SRC_DIR}/firmngin_health.cpp"
+        "${FNG_SRC_DIR}/firmngin_health_idf.cpp"
         "${FNG_SRC_DIR}/firmngin_i2s.cpp"
         "${FNG_SRC_DIR}/firmngin_identity.cpp"
         "${FNG_SRC_DIR}/firmngin_mqtt.cpp"
@@ -37,5 +39,5 @@ idf_component_register(
     REQUIRES
         esp_http_client app_update nvs_flash esp_timer mbedtls mqtt driver freertos json
     PRIV_REQUIRES
-        esp-tls tcp_transport esp_partition spi_flash esp_netif lwip esp_event
+        esp-tls tcp_transport esp_partition spi_flash esp_netif lwip esp_event fatfs
 )
