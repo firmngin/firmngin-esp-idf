@@ -422,7 +422,9 @@ void test_upgrade_recovers_legacy_backup_with_broker_ca()
     TEST_ASSERT_EQUAL_STRING("ca", loaded.tlsMode.c_str());
     TEST_ASSERT_EQUAL_STRING(legacy.caCert.c_str(), loaded.caCert.c_str());
     TEST_ASSERT_FALSE(fs.files.count(oldStore.layout.marker));
-    TEST_ASSERT_TRUE(oldStore.load(loaded));
+    // Read the original record with the legacy validator, without applying the
+    // current firmware's load-time conversion a second time.
+    TEST_ASSERT_TRUE(oldStore.loadRecord(active, loaded));
     TEST_ASSERT_TRUE(sameIdentity(loaded, legacy));
 }
 
