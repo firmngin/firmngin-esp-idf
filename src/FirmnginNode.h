@@ -12,7 +12,8 @@ class FirmnginNode {
     bool paired = false;
     std::map<FngText, std::function<bool(EntityCommand &)>> handlers;
     uint32_t lastSent = 0;
-    std::function<void()> joined, left;
+    std::function<void()> joined, left, answered;
+    bool answeredOnce = false;
     FngPrefs prefs;
     bool ready = false;
     uint64_t revision = 0;
@@ -22,6 +23,7 @@ class FirmnginNode {
     void resetLink() {
         session = fng_radio::Session();
         challenge = "";
+        answeredOnce = false;
         bool was = paired;
         paired = false;
         if (was && left) left();
@@ -31,14 +33,21 @@ public:
     FirmnginNode(const char *deviceId, const char *deviceKey) : id(deviceId), secret(deviceKey) {}
     void onPaired(std::function<void()> fn) { joined = fn; }
     void onUnpaired(std::function<void()> fn) { left = fn; }
+    void onPairingAnswer(std::function<void()> fn) { answered = fn; }
     void onEntity(const Entity &entity, std::function<bool(EntityCommand &)> fn) {
         handlers[entity.key()] = fn;
     }
     bool isPaired() const { return paired; }
-    void openPairing() {
-        if (!ready || paired) return;
+    bool pairingActive() {
+        if (paired) return false;
+        return pairing.active(fng_now_ms());
+    }
+    bool openPairing() {
+        if (!ready || paired) return false;
         pairing.open(fng_now_ms());
+        answeredOnce = false;
         lastHello = fng_now_ms() - period;
+        return true;
     }
     bool begin(fng_radio::Sender sendFrame, uint32_t interval = 5000) {
         if (!sendFrame || !secret.length() || !id.length() || id.length() > 64 ||
@@ -85,7 +94,10 @@ public:
             FngText token = pairing.answer(frame, id, challenge, fng_now_ms());
             if (!token.length()) return;
             FngText proof = mac(secret, FngText("firmngin-bind-v1|") + id + "|" + token);
-            if (proof.length() == 64) out((FngText("+D ") + id + " " + token + " " + proof).c_str());
+            if (proof.length() == 64 && out((FngText("+D ") + id + " " + token + " " + proof).c_str()) && !answeredOnce) {
+                answeredOnce = true;
+                if (answered) answered();
+            }
             return;
         }
         if (!paired && challenge.length() == 24 &&

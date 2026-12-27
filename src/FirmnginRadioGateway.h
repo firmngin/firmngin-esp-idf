@@ -31,8 +31,15 @@ class FirmnginRadioGateway {
 
 public:
     explicit FirmnginRadioGateway(Firmngin &instance) : cloud(instance) {}
-    void openPairing() {
-        if (out) cloud._radioBinding.open(fng_now_ms());
+    bool openPairing(const char *child = nullptr) {
+        if (!out) return false;
+        const uint32_t now = fng_now_ms();
+        cloud._radioBinding.open(now);
+        if (child != nullptr && !cloud._radioBinding.pin(child, now)) {
+            cloud._radioBinding.close();
+            return false;
+        }
+        return true;
     }
     bool authenticated(const FngText &id) {
         auto it = peers.find(id);

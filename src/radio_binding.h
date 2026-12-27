@@ -44,17 +44,26 @@ public:
 
 class GatewayBinding {
     PairWindow window;
-    FngText id, hello, token, proof;
+    FngText id, hello, token, proof, target;
     uint32_t selected = 0, sent = 0;
     bool requested = false, committedCandidate = false;
     uint32_t proofAt = 0;
 public:
     void close() {
         window.close();
-        id = hello = token = proof = "";
+        id = hello = token = proof = target = "";
         requested = committedCandidate = false;
     }
     void open(uint32_t now) { close(); window.open(now); }
+    bool active(uint32_t now) { return window.active(now); }
+    bool pin(const FngText &name, uint32_t now) {
+        if (!window.active(now) || proof.length() || !name.length() || name.length() > 64 ||
+            strchr("_.-", name[0]) ||
+            strspn(name.c_str(), "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != name.length() ||
+            (id.length() && name != id)) return false;
+        target = name;
+        return true;
+    }
     bool pending(uint32_t now) {
         if (!window.active(now)) {
             if (id.length()) close();
@@ -81,7 +90,8 @@ public:
         if (!window.active(now) || proof.length() || !name.length() || name.length() > 64 ||
             strchr("_.-", name[0]) ||
             strspn(name.c_str(), "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != name.length() ||
-            nonce.length() != 24 || (id.length() && name != id)) return false;
+            nonce.length() != 24 || (target.length() && name != target) ||
+            (id.length() && name != id)) return false;
         if (!id.length()) { selected = now; id = name; }
         hello = nonce;
         return true;
