@@ -21,7 +21,7 @@ class FirmnginDiscoveryCLI {
     }
     void show(const FngText &id) {
         Console.printf("%s  %s\n", id.c_str(), radio.authenticated(id) ? "authenticated" :
-                       cloud.child(id).isBound() ? "assigned, awaiting handshake" : "unverified sighting");
+                       radio.isBound(id) ? "assigned, awaiting handshake" : "unverified sighting");
     }
     void execute() {
         FngText cmd = fng_trim(line);
@@ -37,7 +37,7 @@ class FirmnginDiscoveryCLI {
         } else if (cmd == "bound" || cmd == "3") {
             unsigned count = 0;
             for (const auto &id : routes) {
-                if (!cloud.child(id).isBound()) continue;
+                if (!radio.isBound(id)) continue;
                 show(id);
                 ++count;
             }
@@ -87,19 +87,16 @@ public:
     void receive(const char *frame) {
         if (!frame) return;
         bool joining = strncmp(frame, "+J ", 3) == 0;
-        if (joining || strncmp(frame, "H ", 2) == 0) {
+        if (scanning && (joining || strncmp(frame, "H ", 2) == 0)) {
             char id[65], challenge[25], extra;
             if (sscanf(frame + (joining ? 3 : 2), "%64[A-Za-z0-9_.-] %24[0-9a-f]%c", id, challenge, &extra) != 2 ||
                 strlen(challenge) != 24) return;
-            if (!scanning && !cloud.child(id).isBound()) return;
-            if (scanning) {
-                prune();
-                auto found = nearby.find(id);
-                if (found != nearby.end()) found->second = fng_now_ms();
-                else if (nearby.size() < 64) {
-                    nearby.emplace(FngText(id), fng_now_ms());
-                    show(id);
-                }
+            prune();
+            auto found = nearby.find(id);
+            if (found != nearby.end()) found->second = fng_now_ms();
+            else if (nearby.size() < 64) {
+                nearby.emplace(FngText(id), fng_now_ms());
+                show(id);
             }
         }
         radio.receive(frame);

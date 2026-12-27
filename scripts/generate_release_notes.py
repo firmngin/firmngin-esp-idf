@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import subprocess
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -82,7 +82,7 @@ def call_openai(url: str, token: str, model: str, prompt: str) -> str:
 def call_anthropic(url: str, token: str, model: str, prompt: str) -> str:
     endpoint = url.rstrip("/")
     if not endpoint.endswith("/messages"):
-        endpoint = endpoint + "/v1/messages"
+        endpoint += "/messages" if endpoint.endswith("/v1") else "/v1/messages"
     body = json.dumps(
         {
             "model": model,
@@ -125,8 +125,8 @@ def generate_notes(version: str, previous_tag: str | None, commits: str) -> str:
         else:
             notes = call_openai(url, token, model, prompt)
         return notes if notes else fallback_notes(commits)
-    except (urllib.error.URLError, KeyError, IndexError, json.JSONDecodeError, ValueError) as exc:
-        print(f"AI release notes failed, using commit list: {exc}", file=sys.stderr)
+    except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+        print(f"AI release notes failed ({type(exc).__name__}), using commit list.", file=sys.stderr)
         return fallback_notes(commits)
 
 

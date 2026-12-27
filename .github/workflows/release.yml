@@ -13,13 +13,20 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -30,6 +37,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
@@ -45,25 +53,29 @@ jobs:
             fi
           fi
 
+          gh auth setup-git
           git fetch --tags --force
-          if git rev-parse "v$version" >/dev/null 2>&1; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "Tag v$version already exists"
+          tag="v$version"
+          tag_exists=false
+          if tag_commit="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+            tag_exists=true
+            if [ "$tag_commit" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Tag $tag already points to another commit. Bump VERSION and run scripts/sync_version.py."
               exit 1
             fi
-            changed="$(git rev-list --count "v$version"..HEAD)"
-            if [ "$changed" -gt 0 ]; then
-              echo "::error::VERSION is still $version (tag v$version already exists) but main has $changed commit(s) since that tag. Bump VERSION and run scripts/sync_version.py before merging."
-              exit 1
+            if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+              echo "Release $tag already exists"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-            echo "Tag v$version already exists and no changes since it; nothing to release"
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "Resuming release for existing tag $tag"
           fi
 
-          previous_tag="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          previous_tag="$(git tag --merged HEAD --list 'v*' --sort=-v:refname |
+            awk -v tag="$tag" '$0 != tag && /^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "previous_tag=$previous_tag" >> "$GITHUB_OUTPUT"
+          echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
           echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "Releasing v$version (previous: ${previous_tag:-none})"
 
@@ -97,7 +109,8 @@ jobs:
             idf.py build &&
             cp ../../examples/keys.h.template main/keys.h &&
             printf '\n#define USE_CA_CERT\n' >> main/keys.h &&
-            idf.py build
+            cp main/keys.h ../../src/keys.h &&
+            idf.py -B build-with-keys build
 
       - name: Generate release notes
         if: steps.meta.outputs.should_release == 'true'
@@ -113,8 +126,9 @@ jobs:
             --output release_notes.md
 
       - name: Create and push tag
-        if: steps.meta.outputs.should_release == 'true'
+        if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.tag_exists == 'false'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
@@ -131,5 +145,6 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "v$VERSION" \
+            --verify-tag \
             --title "v$VERSION" \
             --notes-file release_notes.md
